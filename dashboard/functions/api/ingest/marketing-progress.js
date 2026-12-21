@@ -41,11 +41,11 @@ export async function onRequestPost(context) {
 
     step = Math.max(0, Math.min(7, Math.floor(step)));
 
-    if (!["running", "completed", "failed"].includes(status)) {
+    if (!["running", "completed", "failed", "skipped"].includes(status)) {
       return json(
         {
           error:
-            "status는 running, completed, failed 중 하나여야 합니다.",
+            "status는 running, completed, failed, skipped 중 하나여야 합니다.",
         },
         400
       );

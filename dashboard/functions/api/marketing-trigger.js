@@ -16,7 +16,7 @@ export async function onRequestPost(context) {
     const postDate = body.post_date;
     const mode = body.mode;
 
-    if (!postDate || !mode) {
+    if (typeof postDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(postDate) || !["morning", "evening"].includes(mode)) {
       return json({ error: "post_date, mode는 필수입니다." }, 400);
     }
 
@@ -55,6 +55,14 @@ export async function onRequestPost(context) {
       return json({ error: "D1 바인딩(DB)이 설정되지 않았습니다." }, 500);
     }
 
+    const post = await env.DB.prepare(
+      "SELECT title, blog_url FROM posts WHERE id = ?1"
+    ).bind(progressId).first();
+    const title = post?.title?.trim();
+    if (!title) {
+      return json({ error: "선택한 탭에 배포할 원고가 없습니다." }, 404);
+    }
+
     await env.DB.prepare(
       `INSERT INTO marketing_progress
          (id, post_date, mode, step, status, message, updated_at)
@@ -80,7 +88,9 @@ export async function onRequestPost(context) {
         },
         body: JSON.stringify({
           event_type: "dashboard-marketing-trigger",
-          client_payload: { post_date: postDate, mode },
+          client_payload: {
+            post_date: postDate, mode, post_title: title, post_url: post.blog_url?.trim() || "",
+          },
         }),
       }
     );
@@ -116,15 +126,6 @@ export async function onRequestPost(context) {
 
       return json({ error: errText + hint, status: resp.status }, 502);
     }
-
-    // ── GitHub dispatch 성공 ────────────────────────────────────────────────
-    await env.DB.prepare(
-      `UPDATE marketing_progress
-       SET status = 'running', message = ?1, updated_at = datetime('now')
-       WHERE id = ?2`
-    )
-      .bind("GitHub Actions 실행 시작. 단계 진행 신호를 기다리는 중...", progressId)
-      .run();
 
     return json({ ok: true, post_date: postDate, mode, id: progressId });
   } catch (err) {

@@ -3,7 +3,8 @@ gemini_client.py — Gemini 호출 공용 모듈 (무료 티어 기준)
 
 - API 키는 URL이 아니라 x-goog-api-key 헤더로 전송 (로그/예외 메시지에 키 노출 방지)
 - 429: 다음 모델로 전환, 전 모델이 429면 30초 대기 후 1회 재순회
-- 5xx/네트워크: 짧은 백오프 재시도 후 다음 모델
+- 읽기 타임아웃/서버 과부하: 대체 모델이 있으면 즉시 전환
+- 모델 전환·재시도에는 호출 단위 대기 예산 적용
 - MAX_TOKENS / 빈 응답 / JSON 파싱 실패: 다음 시도·다음 모델
 - 모델 목록은 환경변수로 교체 가능 (예: GEMINI_MODELS="gemini-3.6-flash,gemini-3.5-flash")
 """
@@ -69,6 +70,7 @@ def call_gemini_text(
     max_retries: int = 2,
     rounds: int = 2,
     validate=None,
+    retry_budget: float = 150,
 ) -> str:
     """응답 원문(JSON 문자열)을 반환합니다. validate(raw)가 예외를 던지면 실패로 간주."""
     if not api_key:
@@ -85,27 +87,46 @@ def call_gemini_text(
     }
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     last_error = "시도 없음"
+    deadline = time.monotonic() + retry_budget
 
     for round_no in range(1, rounds + 1):
-        rate_limited = False
+        rate_limited = 0
 
-        for model in models:
+        for index, model in enumerate(models):
             url = _API.format(model=model)
+            has_fallback = index + 1 < len(models)
 
             for attempt in range(1, max_retries + 1):
 
-                def _retry_or_next(reason: str) -> bool:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GeminiError(f"Gemini 재시도 대기 예산 초과. 마지막 오류: {_redact(last_error, api_key)}")
+                read_timeout = min(timeout, 45 if has_fallback else timeout, remaining)
+
+                def _retry_or_next(reason: str, *, prefer_fallback: bool = False) -> bool:
                     """True면 같은 모델 재시도, False면 다음 모델."""
                     nonlocal last_error
                     last_error = f"{model}: {reason}"
                     logger.warning(f"[Gemini] {last_error} (시도 {attempt}/{max_retries})")
-                    if attempt < max_retries:
-                        time.sleep(min(2 ** attempt, 8))
+                    delay = min(2 ** attempt, 8)
+                    if (
+                        attempt < max_retries
+                        and not (prefer_fallback and has_fallback)
+                        and time.monotonic() + delay < deadline
+                    ):
+                        time.sleep(delay)
                         return True
                     return False
 
                 try:
-                    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+                    resp = requests.post(
+                        url, headers=headers, json=payload,
+                        timeout=(min(5, remaining), read_timeout),
+                    )
+                except requests.Timeout as e:
+                    if _retry_or_next(f"네트워크 오류 {type(e).__name__}", prefer_fallback=True):
+                        continue
+                    break
                 except requests.RequestException as e:
                     if _retry_or_next(f"네트워크 오류 {type(e).__name__}"):
                         continue
@@ -114,7 +135,7 @@ def call_gemini_text(
                 code = resp.status_code
 
                 if code == 429:
-                    rate_limited = True
+                    rate_limited += 1
                     last_error = f"{model}: HTTP 429(한도 초과)"
                     logger.warning(f"[Gemini] {last_error} → 다음 모델로 전환")
                     break
@@ -125,7 +146,7 @@ def call_gemini_text(
                     logger.warning(f"[Gemini] {last_error} → 다음 모델로 전환")
                     break
                 if code in _RETRY_SERVER:
-                    if _retry_or_next(f"HTTP {code}"):
+                    if _retry_or_next(f"HTTP {code}", prefer_fallback=code in (503, 504)):
                         continue
                     break
                 if code != 200:
@@ -183,12 +204,13 @@ def call_gemini_text(
                 logger.info(f"[Gemini] 성공: model={model}, {len(raw)}자")
                 return raw
 
-        if rate_limited and round_no < rounds:
-            logger.warning("[Gemini] 전 모델 한도 초과 가능성 → 30초 대기 후 재순회")
-            time.sleep(30)
-            continue
-        if not rate_limited:
+        if (
+            not models or rate_limited != len(models)
+            or round_no >= rounds or time.monotonic() + 30 >= deadline
+        ):
             break
+        logger.warning("[Gemini] 전 모델 한도 초과 → 30초 대기 후 재순회")
+        time.sleep(30)
 
     raise GeminiError(
         f"모든 Gemini 모델 호출 실패 (시도 모델: {', '.join(models)}). "
