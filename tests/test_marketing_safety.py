@@ -62,6 +62,7 @@ class MarketingEntryTests(unittest.TestCase):
             "MARKETING_POST_DATE": "2026-12-19",
             "MARKETING_MODE": "evening",
             "MARKETING_POST_TITLE": "선택한 글",
+            "GEMINI_API_KEY": "fixture",
         }
 
     def test_duplicate_closes_as_skipped_before_publish(self):
@@ -98,6 +99,56 @@ class MarketingEntryTests(unittest.TestCase):
             crawler.return_value.get_selected_post.return_value = None
             pipeline.main()
         crawler.return_value.get_post_as_dict.assert_not_called()
+        self.assertEqual(progress.call_args.kwargs["status"], "failed")
+        publisher.assert_not_called()
+
+    def test_selected_post_reaches_mock_publisher_with_selected_mode(self):
+        pipeline = self.module
+        selected = {"post_id": "selected", "title": "선택한 글",
+                    "url": "https://seedsup.tistory.com/1", "mode": "morning"}
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(pipeline, "TistoryCrawler") as crawler,
+            patch.object(pipeline, "GistStateManager") as state,
+            patch.object(pipeline, "ContentAdapter") as adapter,
+            patch.object(pipeline, "VideoGenerator") as video,
+            patch.object(pipeline, "SNSThumbnailGenerator") as thumbnail,
+            patch.object(pipeline, "PublisherDispatcher") as publisher,
+            patch.object(pipeline.dashboard_client, "shorten_url", return_value=selected["url"]),
+            patch.object(pipeline.dashboard_client, "push_marketing_progress", return_value=True) as progress,
+            patch.object(pipeline, "_push_results_to_dashboard"),
+        ):
+            crawler.return_value.get_selected_post.return_value = selected.copy()
+            state.return_value.is_already_processed.return_value = False
+            adapter.return_value.generate_all.return_value = {"blog_url": selected["url"]}
+            video.return_value.generate_with_text_only_fallback.return_value = None
+            video.return_value.generate_tiktok_with_fallback.return_value = None
+            video.return_value.last_tiktok_hashtags = []
+            thumbnail.return_value.generate_all.return_value = {}
+            publisher.return_value.publish_all.return_value = {"youtube": {"status": "ok"}}
+            pipeline.main()
+        adapter.return_value.generate_all.assert_called_once_with(dict(selected, mode="evening"))
+        self.assertEqual(publisher.return_value.publish_all.call_args.kwargs["content"]["blog_url"], selected["url"])
+        self.assertEqual(progress.call_args.kwargs["status"], "completed")
+
+    def test_gemini_failure_keeps_the_post_eligible_for_retry(self):
+        pipeline = self.module
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(pipeline, "TistoryCrawler") as crawler,
+            patch.object(pipeline, "GistStateManager") as state,
+            patch.object(pipeline, "ContentAdapter") as adapter,
+            patch.object(pipeline, "PublisherDispatcher") as publisher,
+            patch.object(pipeline.dashboard_client, "push_marketing_progress", return_value=True) as progress,
+            self.assertRaises(SystemExit),
+        ):
+            crawler.return_value.get_selected_post.return_value = {
+                "post_id": "selected", "title": "선택한 글", "mode": "morning",
+            }
+            state.return_value.is_already_processed.return_value = False
+            adapter.return_value.generate_all.side_effect = gemini_client.GeminiError("timeout")
+            pipeline.main()
+        state.return_value.mark_as_processed.assert_not_called()
         self.assertEqual(progress.call_args.kwargs["status"], "failed")
         publisher.assert_not_called()
 

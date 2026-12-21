@@ -332,8 +332,6 @@ def main():
         logger.error(f"  → {msg}")
         state.add_log("CONTENT_FAILED", msg, post_id=post_id,
                       post_title=post_title, level="ERROR")
-        state.mark_as_processed(post_id, post_title, post_url,
-                                 {"error": {"status": "error", "message": msg}})
         state.save()
 
         dashboard_client.push_marketing_progress(
