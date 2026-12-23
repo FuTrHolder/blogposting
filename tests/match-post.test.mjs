@@ -68,7 +68,11 @@ test("dashboard choice is bound to the current draft and feed; dispatch only onc
   let xml = item(1, content) + item(2, content);
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
-    if (url === "https://seedsup.tistory.com/rss") return new Response(xml);
+    if (url === "https://seedsup.tistory.com/rss") {
+      const types = new Headers(options.headers).get("accept")?.split(",").map(type => type.trim());
+      if (!types?.includes("text/xml")) return new Response(null, { status: 406 });
+      return new Response(xml, { headers: { "Content-Type": "text/xml;charset=UTF-8" } });
+    }
     assert.equal(url, "https://api.github.com/repos/test/test/dispatches");
     calls.push(JSON.parse(options.body).client_payload);
     return new Response(null, { status: 204 });

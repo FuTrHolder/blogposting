@@ -93,7 +93,8 @@ export async function matchPost(post, xml) {
 
 export async function findPublishedPost(post) {
   const feed = await fetch(BLOG + "/rss", {
-    headers: { Accept: "application/rss+xml, application/xml" },
+    // Tistory serves text/xml and returns 406 if the Accept list excludes it.
+    headers: { Accept: "application/rss+xml, application/xml, text/xml" },
     signal: AbortSignal.timeout(10000),
   });
   if (!feed.ok) throw new Error("티스토리 RSS 조회 실패 (HTTP " + feed.status + ")");
