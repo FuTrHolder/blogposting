@@ -1,4 +1,5 @@
 let currentDate = null;
+let currentDraftId = null;
 let currentMode = null;
 let currentThumbnailUrl = "";
 let currentBlogUrl = "";
@@ -556,6 +557,12 @@ function selectTab(postDate, mode, btn) {
 // ── 탭 전환 시 기존 화면 초기화 ─────────────────────────────────────────────
 
 function resetPostView() {
+  ++marketingProgressPollId;
+  currentDraftId = null;
+  hidePostChoices();
+  updateMarketingProgress(0, "idle", "마케팅 실행 대기 중");
+  document.getElementById("trigger-status").textContent = "";
+  document.getElementById("trigger-btn").disabled = true;
   const postTitle = document.getElementById("post-title");
   const titleText = document.getElementById("title-text");
   const contentText = document.getElementById("content-text");
@@ -699,6 +706,10 @@ async function loadContent(postDate, mode) {
     return;
   }
 
+  currentDraftId = post.draft_id;
+  const activeTarget = getMarketingProgressTarget();
+  const busy = activeTarget?.post_date === postDate && activeTarget.mode === mode;
+  document.getElementById("trigger-btn").disabled = busy || !currentDraftId || blogFailed;
   currentBlogUrl = post?.blog_url || "";
 
   // ── 제목 + 본문 HTML ─────────────────────────────────────────────────────
@@ -1714,6 +1725,7 @@ function startMarketingProgressPolling(
 // ── 새로고침 후 진행률 복원 ─────────────────────────────────────────────────
 
 async function initMarketingProgress() {
+  const initialPollId = marketingProgressPollId;
   const target =
     getMarketingProgressTarget();
 
@@ -1737,6 +1749,7 @@ async function initMarketingProgress() {
         target.mode
       );
 
+    if (initialPollId !== marketingProgressPollId) return;
     if (
       !progress ||
       !progress.exists
@@ -1811,6 +1824,7 @@ async function initMarketingProgress() {
     }
 
   } catch (err) {
+    if (initialPollId !== marketingProgressPollId) return;
     console.warn(
       "마케팅 진행률 복원 실패:",
       err
@@ -1828,137 +1842,98 @@ async function initMarketingProgress() {
 
 // ── 마케팅 실행 버튼 ─────────────────────────────────────────────────────────
 
+function hidePostChoices() {
+  document.getElementById("post-match").hidden = true;
+  document.getElementById("match-options").replaceChildren();
+  document.getElementById("match-submit").disabled = true;
+}
+
+function showPostChoices(candidates) {
+  const options = document.getElementById("match-options");
+  for (const item of candidates) {
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "candidate";
+    radio.value = item.key;
+    radio.required = true;
+    const title = document.createElement("span");
+    title.textContent = item.title;
+    const detail = document.createElement("small");
+    detail.textContent = item.published + " KST · " +
+      (item.exact ? "원고 ID 일치" : "본문 유사도 " + Math.round(item.score * 100) + "%");
+    const article = document.createElement("a");
+    article.href = item.link;
+    article.target = "_blank";
+    article.rel = "noopener noreferrer";
+    article.textContent = "원문 확인";
+    detail.append(article);
+    label.append(radio, title, detail);
+    options.append(label);
+  }
+  document.getElementById("post-match").hidden = false;
+}
+
 function initMarketingTrigger() {
-  const triggerButton =
-    document.getElementById(
-      "trigger-btn"
-    );
+  const button = document.getElementById("trigger-btn");
+  const status = document.getElementById("trigger-status");
+  const form = document.getElementById("post-match");
+  if (!button || !form) return;
 
-  if (!triggerButton) return;
-
-  triggerButton.addEventListener(
-    "click",
-    async () => {
-      if (
-        !currentDate ||
-        !currentMode
-      ) {
+  async function run(candidateKey) {
+    if (!currentDraftId || blogRunning || blogFailed || !currentHasPost) return;
+    const postDate = currentDate;
+    const mode = currentMode;
+    const draft = currentDraftId;
+    const requestId = ++marketingProgressPollId;
+    hidePostChoices();
+    button.disabled = true;
+    status.textContent = "";
+    updateMarketingProgress(0, "running", "티스토리 발행 글 확인 중…");
+    try {
+      const response = await fetch("/api/marketing-trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          post_date: postDate, mode, draft_id: draft, candidate_key: candidateKey,
+        }),
+      });
+      const data = await response.json();
+      if (requestId !== marketingProgressPollId || currentDraftId !== draft) return;
+      if (!response.ok || !data.ok) {
+        throw new Error(data.error || "마케팅 실행 요청에 실패했습니다.");
+      }
+      if (data.selection_required) {
+        updateMarketingProgress(0, "idle", "자동으로 글을 확정할 수 없어 배포를 보류했습니다.");
+        showPostChoices(data.candidates);
         return;
       }
-
-      // 원고 작성 중이거나 원고가 없으면 실행하지 않음 (버튼 비활성화의 이중 안전장치)
-      if (blogRunning || blogFailed || currentHasPost === false) {
-        applyTriggerBlock();
-        return;
-      }
-
-      const postDate =
-        currentDate;
-
-      const mode =
-        currentMode;
-
-      const statusElement =
-        document.getElementById(
-          "trigger-status"
-        );
-
-      // 실행 대상을 먼저 저장합니다.
-      // 이후 브라우저를 새로고침해도 복원할 수 있습니다.
-      setMarketingProgressTarget(
-        postDate,
-        mode
-      );
-
-      // 기존 polling을 무효화합니다.
-      ++marketingProgressPollId;
-
-      triggerButton.disabled = true;
-
-      updateMarketingProgress(
-        0,
-        "running",
-        "마케팅 워크플로우 실행 요청 중..."
-      );
-
-      if (statusElement) {
-        statusElement.textContent =
-          "GitHub Actions 실행 요청 중...";
-      }
-
-      try {
-        const res =
-          await fetch(
-            "/api/marketing-trigger",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type":
-                  "application/json",
-                Accept:
-                  "application/json"
-              },
-              body: JSON.stringify({
-                post_date:
-                  postDate,
-                mode:
-                  mode
-              })
-            }
-          );
-
-        const data =
-          await res.json().catch(
-            () => ({})
-          );
-
-        if (
-          !res.ok ||
-          !data.ok
-        ) {
-          throw new Error(
-            data.error ||
-            "마케팅 워크플로우 실행 요청에 실패했습니다."
-          );
-        }
-
-        updateMarketingProgress(
-          0,
-          "running",
-          "GitHub Actions 실행 시작"
-        );
-
-        if (statusElement) {
-          statusElement.textContent =
-            "요청 완료. 마케팅 워크플로우 진행 상황을 확인하고 있습니다...";
-        }
-
-        startMarketingProgressPolling(
-          postDate,
-          mode
-        );
-
-      } catch (err) {
-        updateMarketingProgress(
-          0,
-          "failed",
-          "마케팅 워크플로우 실행 요청 실패"
-        );
-
-        if (statusElement) {
-          statusElement.textContent =
-            `실행 실패: ${
-              err.message || err
-            }`;
-        }
-
-        triggerButton.disabled =
-          false;
-
-        clearMarketingProgressTarget();
-      }
+      updateMarketingProgress(0, "running", "마케팅 실행 요청 완료");
+      status.textContent = "배포 대상 · " + data.title;
+      startMarketingProgressPolling(postDate, mode);
+    } catch (err) {
+      if (requestId !== marketingProgressPollId) return;
+      updateMarketingProgress(0, "failed", err.message);
+      button.disabled = false;
+      applyTriggerBlock();
     }
-  );
+  }
+
+  button.addEventListener("click", () => run());
+  form.addEventListener("change", () => {
+    document.getElementById("match-submit").disabled = !form.querySelector("input:checked");
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const choice = form.querySelector("input:checked");
+    if (choice) void run(choice.value);
+  });
+  document.getElementById("match-cancel").addEventListener("click", () => {
+    hidePostChoices();
+    updateMarketingProgress(0, "idle", "선택을 취소했습니다.");
+    button.disabled = false;
+    applyTriggerBlock();
+  });
 }
 
 // ── 텍스트 복사 버튼 ────────────────────────────────────────────────────────
