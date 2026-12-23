@@ -317,6 +317,26 @@ textarea:focus { border-color: var(--amber); }
   color: #14100A;
 }
 #trigger-btn:hover { background: var(--amber-strong); border-color: var(--amber-strong); }
+#post-match fieldset { min-width: 0; border: 0; padding: 0; margin: 16px 0; }
+#post-match legend { font-weight: 600; margin-bottom: 10px; font-size: 14px; }
+#match-options { display: grid; gap: 8px; max-height: 360px; overflow-y: auto; }
+#match-options label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 10px;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#match-options label:has(:checked) { border-color: var(--amber); }
+#match-options input { accent-color: var(--amber); }
+#match-options small { grid-column: 2; color: var(--text-dim); }
+#match-options a { color: var(--amber-strong); margin-left: 12px; }
+#match-submit:enabled { background: var(--amber); color: var(--bg); }
 
 .btn-group { display: flex; gap: 6px; }
 .btn-row { display: flex; gap: 6px; margin: 10px 0; }

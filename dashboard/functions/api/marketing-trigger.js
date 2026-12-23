@@ -7,6 +7,8 @@
 //   GITHUB_OWNER      : 예) FuTrHolder
 //   GITHUB_REPO       : 예) blogposting
 
+import { draftId, findPublishedPost } from "../../lib/match-post.js";
+
 export async function onRequestPost(context) {
   const { request, env } = context;
 
@@ -56,25 +58,50 @@ export async function onRequestPost(context) {
     }
 
     const post = await env.DB.prepare(
-      "SELECT title, blog_url FROM posts WHERE id = ?1"
+      "SELECT id, post_date, mode, title, content FROM posts WHERE id = ?1"
     ).bind(progressId).first();
-    const title = post?.title?.trim();
-    if (!title) {
+    if (!post?.title?.trim() || !post.content?.trim()) {
       return json({ error: "선택한 탭에 배포할 원고가 없습니다." }, 404);
     }
 
-    await env.DB.prepare(
+    if (body.draft_id !== await draftId(post)) {
+      return json({ error: "원고가 변경되었습니다. 새로고침 후 다시 확인하세요." }, 409);
+    }
+
+    const match = await findPublishedPost(post);
+    let selected = match.selected;
+    if (body.candidate_key) {
+      // Re-read the feed and bind the choice to this exact revision of both articles.
+      selected = match.candidates?.find(item => item.key === body.candidate_key);
+      if (!selected) {
+        return json({ error: "후보 글이 바뀌었습니다. 다시 조회해 주세요." }, 409);
+      }
+    }
+    if (!selected) {
+      if (!match.candidates.length) {
+        return json({ error: "발행 글을 찾지 못했습니다. 티스토리 공개 발행과 RSS 반영 여부를 확인하세요." }, 404);
+      }
+      return json({ ok: true, selection_required: true, candidates: match.candidates });
+    }
+
+    const lock = await env.DB.prepare(
       `INSERT INTO marketing_progress
          (id, post_date, mode, step, status, message, updated_at)
-       VALUES (?1, ?2, ?3, 0, 'running', ?4, datetime('now'))
+       SELECT ?1, ?2, ?3, 0, 'running', ?4, datetime('now')
+       FROM posts WHERE id = ?1 AND title = ?5 AND content = ?6
        ON CONFLICT(id) DO UPDATE SET
          step = 0,
          status = 'running',
          message = excluded.message,
-         updated_at = datetime('now')`
+         updated_at = datetime('now')
+       WHERE marketing_progress.status != 'running'
+          OR marketing_progress.updated_at < datetime('now', '-35 minutes')`
     )
-      .bind(progressId, postDate, mode, "GitHub Actions 실행 요청 중...")
+      .bind(progressId, postDate, mode, "GitHub Actions 실행 요청 중...", post.title, post.content)
       .run();
+    if (!lock.meta.changes) {
+      return json({ error: "이미 실행 중이거나 원고가 변경되었습니다. 새로고침해 주세요." }, 409);
+    }
 
     // ── GitHub Actions 실행 ─────────────────────────────────────────────────
     const resp = await fetch(
@@ -89,11 +116,11 @@ export async function onRequestPost(context) {
         body: JSON.stringify({
           event_type: "dashboard-marketing-trigger",
           client_payload: {
-            post_date: postDate, mode, post_title: title, post_url: post.blog_url?.trim() || "",
+            post_date: postDate, mode, post_title: selected.title, post_url: selected.link,
           },
         }),
       }
-    );
+    ).catch(() => new Response("GitHub 연결 실패", { status: 502 }));
 
     // ── GitHub dispatch 실패 ────────────────────────────────────────────────
     if (!resp.ok) {
@@ -127,7 +154,7 @@ export async function onRequestPost(context) {
       return json({ error: errText + hint, status: resp.status }, 502);
     }
 
-    return json({ ok: true, post_date: postDate, mode, id: progressId });
+    return json({ ok: true, post_date: postDate, mode, id: progressId, title: selected.title });
   } catch (err) {
     return json({ error: String(err) }, 500);
   }

@@ -1,6 +1,8 @@
 // GET /api/posts            → 최근 포스트 목록 (탭 구성용)
 // GET /api/posts?date=&mode= → 특정 날짜/모드 포스트 상세
 
+import { draftId } from "../../lib/match-post.js";
+
 export async function onRequestGet(context) {
   const { request, env } = context;
   const url = new URL(request.url);
@@ -21,7 +23,9 @@ export async function onRequestGet(context) {
       )
         .bind(postDate, mode)
         .first();
-      return json(row || null);
+      if (!row) return json(null);
+      const id = await draftId(row);
+      return json({ ...row, draft_id: id, content: "<!-- seedsup:" + id + " -->\n" + row.content });
     }
 
     // 원고 작성 워크플로우가 시작되면(blog_progress 행 생성) 아직 posts 행이 없어도
