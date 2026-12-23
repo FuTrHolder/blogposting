@@ -15,8 +15,8 @@ v7 유지:
   - YouTube/Facebook/Instagram/Threads 자동 발행
 
 실행 흐름:
-  1. Gist에서 처리 완료 내역 로드 → 중복 방지
-  2. 티스토리 RSS 폴링 → 새 글 감지
+  1. 티스토리 RSS에서 선택한 글 확인
+  2. Gist에서 처리 완료 내역 로드 → 중복 방지
   3. 이미 처리된 글이면 즉시 종료
   4. Gemini로 플랫폼별 콘텐츠 생성
   5a. 쇼츠/릴스용 영상 제작 (58초 이하, 속도 자동 조정)
@@ -33,7 +33,7 @@ import os
 import re
 import sys
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -231,59 +231,40 @@ def main():
     now_kst = datetime.now(KST)
     timestamp = now_kst.strftime("%Y%m%d_%H%M")
 
-    dashboard_post_date = (
-        os.environ.get("MARKETING_POST_DATE", "").strip()
-        or now_kst.strftime("%Y-%m-%d")
-    )
+    post_date_str = os.environ.get("MARKETING_POST_DATE", "").strip()
+    mode = os.environ.get("MARKETING_MODE", "").strip()
+    title = os.environ.get("MARKETING_POST_TITLE", "").strip()
+    target_url = os.environ.get("MARKETING_POST_URL", "").strip()
 
-    dashboard_mode = (
-        os.environ.get("MARKETING_MODE", "").strip()
-        or ""
-    )
+    try:
+        valid_date = date.fromisoformat(post_date_str).isoformat() == post_date_str
+    except ValueError:
+        valid_date = False
+    if not valid_date or mode not in {"morning", "evening"}:
+        sys.exit("마케팅 대상 원고의 날짜와 모드를 확인하세요.")
 
-    post_date_str = dashboard_post_date
+    def report_status(status: str, message: str, step: int = 0) -> bool:
+        return dashboard_client.push_marketing_progress(
+            post_date=post_date_str, mode=mode, step=step,
+            status=status, message=message,
+        )
 
-    logger.info("=" * 60)
-    logger.info("마케팅 자동화 시작")
-    logger.info(f"실행 시각: {now_kst.strftime('%Y-%m-%d %H:%M:%S KST')}")
-    logger.info("=" * 60)
+    if not (title or target_url):
+        message = "마케팅 대상 원고의 제목 또는 티스토리 URL이 필요합니다."
+        report_status("failed", message)
+        sys.exit(message)
 
-    # ── 상태 관리자 초기화 ────────────────────────────────────────────────
+    report_status("running", "선택한 티스토리 글 확인 중...")
+    post = TistoryCrawler().get_selected_post(post_date_str, title, target_url)
+    if not post:
+        message = "티스토리 RSS에서 선택한 글을 하나로 확인할 수 없습니다."
+        report_status("failed", message)
+        sys.exit(message)
+    post["mode"] = mode
+
     state = GistStateManager()
     state.load()
-    # 대시보드에서 전달된 실행 정보가 있으면
-    # RSS 단계부터 진행률을 기록할 수 있습니다.
-    if dashboard_post_date and dashboard_mode:
-        dashboard_client.push_marketing_progress(
-            post_date=dashboard_post_date,
-            mode=dashboard_mode,
-            step=0,
-            status="running",
-            message="마케팅 워크플로우 시작",
-        )
     state.add_log("RUN_START", f"마케팅 자동화 시작 (force={force})")
-
-    # ── 1. 티스토리 새 글 감지 ────────────────────────────────────────────
-    logger.info("[1/7] 티스토리 RSS 크롤링 중...")
-    crawler = TistoryCrawler()
-    post    = crawler.get_post_as_dict(force=True)
-
-    if not post:
-        msg = "RSS에서 글을 가져올 수 없음. 종료."
-        logger.info(msg)
-        state.add_log("NO_POST", msg, level="WARNING")
-        state.save()
-
-        if dashboard_post_date and dashboard_mode:
-            dashboard_client.push_marketing_progress(
-                post_date=dashboard_post_date,
-                mode=dashboard_mode,
-                step=0,
-                status="failed",
-                message="RSS에서 마케팅 대상 글을 가져오지 못했습니다.",
-            )
-
-        sys.exit(0)
 
     post_id      = post.get("post_id", "")
     post_title   = post.get("title", "")
@@ -296,14 +277,17 @@ def main():
     logger.info(f"  → 본문 길이: {len(blog_content)}자")
 
     # ── Gist 중복 체크 ────────────────────────────────────────────────────
-    if not force and state.is_already_processed(post_id):
+    already_processed = state.is_already_processed(post_id)
+    if not force and already_processed:
         msg = f"이미 처리된 포스트. 종료. (post_id: {post_id})"
         logger.info(f"⏭️  {msg}")
         state.add_log("SKIP_DUPLICATE", msg, post_id=post_id, post_title=post_title)
         state.save()
-        sys.exit(0)
+        if not report_status("skipped", "건너뜀: 이미 배포 처리된 글입니다.", step=1):
+            sys.exit("중복 실행을 건너뛰었으나 대시보드 상태 저장에 실패했습니다.")
+        return
 
-    if force and state.is_already_processed(post_id):
+    if force and already_processed:
         logger.warning(f"⚠️  force=true 이므로 재실행: {post_title}")
         state.add_log("FORCE_RERUN", f"force=true로 재실행: {post_title}",
                       post_id=post_id, post_title=post_title, level="WARNING")
@@ -311,15 +295,6 @@ def main():
     state.add_log("PROCESS_START", f"포스트 처리 시작: {post_title}",
                   post_id=post_id, post_title=post_title)
     logger.info(f"  → 모드: {post['mode']} | 새 글 처리 시작")
-
-    # 대시보드 진행률 초기화
-    dashboard_client.push_marketing_progress(
-        post_date=post_date_str,
-        mode=post["mode"],
-        step=0,
-        status="running",
-        message="마케팅 워크플로우 시작",
-    )
 
     dashboard_client.push_marketing_progress(
         post_date=post_date_str,
@@ -357,8 +332,6 @@ def main():
         logger.error(f"  → {msg}")
         state.add_log("CONTENT_FAILED", msg, post_id=post_id,
                       post_title=post_title, level="ERROR")
-        state.mark_as_processed(post_id, post_title, post_url,
-                                 {"error": {"status": "error", "message": msg}})
         state.save()
 
         dashboard_client.push_marketing_progress(

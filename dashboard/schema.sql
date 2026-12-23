@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS marketing_progress (
   mode TEXT NOT NULL,               -- morning | evening
   step INTEGER NOT NULL DEFAULT 0,  -- 0 ~ 7
   status TEXT NOT NULL DEFAULT 'running',
-                                    -- running | completed | failed
+                                    -- running | completed | failed | skipped
   message TEXT,
   updated_at TEXT DEFAULT (datetime('now'))
 );

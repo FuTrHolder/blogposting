@@ -581,6 +581,7 @@ def push_marketing_progress(
       running
       completed
       failed
+      skipped
 
     진행률 업로드 실패가 전체 마케팅 파이프라인을 중단시키지 않도록
     항상 예외를 내부에서 처리합니다.
@@ -600,7 +601,7 @@ def push_marketing_progress(
 
     status = str(status or "running").strip().lower()
 
-    if status not in {"running", "completed", "failed"}:
+    if status not in {"running", "completed", "failed", "skipped"}:
         status = "running"
 
     payload = {

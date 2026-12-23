@@ -24,6 +24,7 @@ import hashlib
 import os
 import html as _html_module
 from datetime import datetime, timezone, timedelta
+from urllib.parse import unquote, urlsplit
 from bs4 import BeautifulSoup
 from dataclasses import dataclass, asdict
 
@@ -414,6 +415,47 @@ class TistoryCrawler:
             _save_state(state)
 
         return post
+
+    def get_selected_post(self, post_date: str, title: str, post_url: str) -> dict | None:
+        """Identify one RSS entry before fetching its article body."""
+        if not (title.strip() or post_url.strip()):
+            return None
+        feed = self._load_feed()
+        if not feed:
+            return None
+
+        def url_key(url: str) -> tuple[str, str, str]:
+            parts = urlsplit(url)
+            return parts.netloc.lower(), unquote(parts.path).rstrip("/"), parts.query
+
+        title_key = " ".join(_decode_html_entities(title).split())
+        expected_url = url_key(post_url) if post_url else None
+        matches = {}
+        for entry in feed.entries:
+            url = entry.get("link", "").strip()
+            if not url:
+                continue
+            entry_url = url_key(url)
+            if expected_url and entry_url != expected_url:
+                continue
+            entry_title = " ".join(_decode_html_entities(entry.get("title", "")).split())
+            if title_key and entry_title != title_key:
+                continue
+            if not expected_url:
+                published = entry.get("published_parsed")
+                if not published:
+                    continue
+                published_kst = datetime(*published[:6], tzinfo=timezone.utc).astimezone(KST)
+                if published_kst.date().isoformat() != post_date:
+                    continue
+            matches[entry_url] = entry
+
+        if len(matches) != 1:
+            return None
+
+        entry = next(iter(matches.values()))
+        post = self._parse_post(entry, self._make_post_id(entry["link"].strip()))
+        return asdict(post) if post else None
 
     def get_recent_posts(
         self,

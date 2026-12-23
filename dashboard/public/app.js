@@ -1498,6 +1498,7 @@ function updateMarketingProgress(
 
   messageElement.textContent =
     message ||
+    (status === "skipped" ? "마케팅 건너뜀" : "") ||
     MARKETING_PROGRESS_MESSAGES[safeStep] ||
     "마케팅 워크플로우 실행 중...";
 }
@@ -1622,12 +1623,14 @@ async function pollMarketingProgress(
         }
 
         if (
-          progress.status === "failed"
+          ["failed", "skipped"].includes(progress.status)
         ) {
           if (statusElement) {
             statusElement.textContent =
               progress.message ||
-              "마케팅 워크플로우 실행 중 오류가 발생했습니다.";
+              (progress.status === "skipped"
+                ? "마케팅 건너뜀"
+                : "마케팅 워크플로우 실행 중 오류가 발생했습니다.");
           }
 
           if (triggerButton) {
@@ -1796,7 +1799,7 @@ async function initMarketingProgress() {
     }
 
     if (
-      progress.status === "failed"
+      ["failed", "skipped"].includes(progress.status)
     ) {
       if (triggerButton) {
         triggerButton.disabled = false;
