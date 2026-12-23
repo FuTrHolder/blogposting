@@ -8,6 +8,9 @@ on:
       - "dashboard/**"
       - "dashboard_client.py"
       - "gemini_client.py"
+      - "content_generator.py"
+      - "news_fetcher.py"
+      - "tests/test_quote_dates.py"
       - "marketing/**"
       - "tests/test_marketing_safety.py"
 
