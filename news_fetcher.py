@@ -330,12 +330,15 @@ class NewsFetcher:
             used_av = not self._av_exhausted
             key = f"{index_name} ({etf} ETF 기준)"
             data = self._fetch_quote(etf)
-            if not data:
-                key = index_name
-                data = self._fetch_yahoo_quote(YAHOO_INDEX_SYMBOLS[index_name])
-
             if data:
                 self._mark_regular_freshness(data, expected, key)
+            if not data or not data["usable"]:
+                fallback = self._fetch_yahoo_quote(YAHOO_INDEX_SYMBOLS[index_name])
+                if fallback:
+                    self._mark_regular_freshness(fallback, expected, index_name)
+                    if fallback["usable"] or not data:
+                        key, data = index_name, fallback
+            if data:
                 summary[key] = data
             else:
                 logger.error(f"{index_name} 시세를 모든 소스에서 가져오지 못했습니다.")
@@ -365,7 +368,7 @@ class NewsFetcher:
                     "'전일 정규장 종가 기준'으로만 표기되고 프리마켓 방향은 단정하지 않습니다."
                 )
 
-        reg_cnt = sum(1 for v in summary.values() if v.get("kind") == "regular")
+        reg_cnt = sum(1 for v in summary.values() if v.get("kind") == "regular" and v["usable"])
         logger.info(f"정규장 지수 데이터 {reg_cnt}/{len(AV_INDEX_ETFS)}건 확보")
         summary["fear_greed"] = self._fetch_fear_greed()
         return summary
@@ -373,14 +376,13 @@ class NewsFetcher:
     @staticmethod
     def _mark_regular_freshness(data: dict, expected: date, label: str) -> None:
         """정규장 종가의 기준일이 예상 거래일과 다르면 stale로 표시합니다."""
-        as_of = data.get("as_of", "")
-        if not as_of:
-            return
-        if as_of != expected.isoformat():
-            data["stale"] = True
+        as_of = data.get("as_of") or "미확인"
+        data["stale"] = as_of != expected.isoformat()
+        data["usable"] = not data["stale"] and data.get("usable", True)
+        if data["stale"]:
             logger.warning(
                 f"[신선도] {label}: 기준일 {as_of} ≠ 예상 최근 거래일 {expected.isoformat()} "
-                f"(휴장/데이터 지연 가능) — 원고에 기준일을 명시합니다."
+                f"(휴장/데이터 지연 가능) — 해당 종가와 등락률을 제외합니다."
             )
 
     def _fetch_quote(self, symbol: str) -> dict | None:
@@ -495,7 +497,7 @@ class NewsFetcher:
         age_min = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60
         session = _session_of(last_ts)
 
-        if age_min > INTRADAY_MAX_AGE_MIN["pre"]:
+        if not 0 <= age_min <= INTRADAY_MAX_AGE_MIN["pre"]:
             logger.warning(
                 f"프리마켓 데이터 낡음 ({symbol}): 마지막 봉 {_fmt_et(last_ts)} "
                 f"({age_min:.0f}분 전) → 사용 안 함"
@@ -540,7 +542,7 @@ class NewsFetcher:
 
         last_ts, last_px = bars[-1]
         age_min = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60
-        if age_min > INTRADAY_MAX_AGE_MIN["futures"]:
+        if not 0 <= age_min <= INTRADAY_MAX_AGE_MIN["futures"]:
             logger.warning(
                 f"선물 데이터 낡음 ({symbol}): 마지막 봉 {_fmt_et(last_ts)} "
                 f"({age_min:.0f}분 전) → 사용 안 함"

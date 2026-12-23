@@ -13,6 +13,8 @@ v3.1: 목차(index_toc) 마크업을 다시 본문 맨 앞으로 되돌림(검�
     '목차' 라벨 텍스트가 없으므로 목록 카드 요약에는 텍스트가 섞이지 않습니다.
 """
 
+from datetime import datetime
+from html import escape
 import json
 import logging
 import re
@@ -194,10 +196,12 @@ _SUMMARY_RULE = """
 ① "안녕하세요", "독자 여러분", "오늘은 ~를 살펴보겠습니다" 같은
    인사말·도입 멘트로 시작하지 않습니다.
 ② 80~140자 이내, 문장 2개 이내로 작성합니다.
-③ morning: 제공된 데이터의 주요 지수 등락률 2개 이상 + 시장을 움직인 핵심 이슈 1개.
-   evening: 현재 프리마켓/선물 방향 + 오늘 밤 가장 중요한 발표 일정 1개
+③ morning: 확인된 정규장 등락률(최대 2개) + 시장을 움직인 핵심 이슈 1개.
+   evening: 확인된 경우에만 프리마켓/선물 방향 + 오늘 밤 가장 중요한 발표 일정 1개
    (제공된 사실 데이터에 있는 항목만, D+0 규칙 준수).
-④ 수치는 반드시 제공된 데이터에 있는 값만 사용하고 추정하지 않습니다.
+④ 지수·ETF·선물의 가격, 등락률과 방향은 해당 세션의 사용 가능 시세만 근거로 합니다.
+   누락된 시세를 뉴스나 다른 세션에서 보충하지 않습니다. 시세가 없는 항목은 제목과 본문에서 생략합니다.
+   종가는 미국 현지 거래일을, 장중 시세는 관측 시각을 명시합니다. ETF 등락률을 지수 등락률로 쓰지 않습니다.
 ⑤ 이 요약 문단 안에서는 <strong> 외의 태그를 쓰지 않습니다.
    <blockquote>는 면책조항 전용입니다.
 ⑥ 필요한 서론이 있다면 요약 문단 다음의 별도 <p>에 작성합니다.
@@ -292,10 +296,10 @@ SYSTEM_EVENING = (
 
 반드시 다음 순서로 작성합니다.
 
-1. 전일 미국 정규장 마감 결과
+1. 확인된 미국 정규장 마감 결과 (종가 미확인 시 생략)
 2. 전일 애프터마켓 이후 현재 프리장까지의 주요 이슈
 3. 오늘 밤 발표 예정인 경제지표 및 기업 실적
-4. 현재 프리마켓/선물 동향
+4. 시세가 제공된 프리마켓/선물 동향만 작성
 5. 오늘 밤 강세·약세 시나리오
 6. 마무리
 
@@ -338,32 +342,61 @@ def _reference_time_block(
     )
 
 
-_MIXED_MARKET_SYNONYMS = [
-    "혼조세를 보였습니다.",
-    "방향성 없이 엇갈린 흐름을 나타냈습니다.",
-    "업종별로 희비가 갈리는 모습이었습니다.",
-    "뚜렷한 방향 없이 등락을 거듭했습니다.",
-    "종목·업종별로 온도차를 보였습니다.",
-]
+def _session_date(value: str) -> str:
+    for fmt in ("%Y년 %m월 %d일", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f"미국 정규장 기준일 형식 오류: {value}")
 
 
-def _pick_mixed_market_phrase(korean_date: str, prefix: str) -> str:
-    idx = sum(ord(c) for c in korean_date) % len(_MIXED_MARKET_SYNONYMS)
-    return f"{prefix} {_MIXED_MARKET_SYNONYMS[idx]}"
-
-
-def _format_market_lines(market_data: dict) -> str:
-    text = ""
+def _market_context(market_data: dict, mode: str, us_market_date: str) -> tuple[str, str]:
+    """원고에 쓸 시세와 누락 안내를 같은 기준으로 구성합니다."""
+    expected = _session_date(us_market_date)
+    closes, intraday, excluded = [], [], []
     for name, data in market_data.items():
         if name == "fear_greed" or not data:
             continue
-        text += (
-            f"- {name}: {data.get('price', '')} "
-            f"({data.get('change', '')}, "
-            f"{data.get('change_pct', '')}) "
-            f"{data.get('direction', '')}\n"
+        kind = data.get("kind", "regular")
+        stamp = data.get("as_of") or ""
+        usable = data.get("usable", True) and not data.get("stale") and data.get("price")
+        if kind == "regular":
+            if not usable or stamp != expected:
+                excluded.append(f"{name} (미국 기준일 {stamp or '미확인'})")
+                continue
+            group = closes
+            label = f"미국 {stamp} 정규장 종가"
+        elif mode == "evening" and kind in ("premarket", "futures") and usable and stamp:
+            group = intraday
+            label = f"{data.get('basis') or kind}, {stamp} / {data.get('as_of_kst', '')}"
+        else:
+            continue
+        group.append(
+            f"- {name} [{label}, {data.get('source') or '출처 미상'}] "
+            f"{data['price']} ({data.get('change', '')}, {data.get('change_pct', '')}) "
+            f"{data.get('direction', '')}"
         )
-    return text
+
+    if not closes and not intraday:
+        raise ValueError(
+            f"미국 {expected} 기준 사용 가능한 시세가 없습니다. "
+            + ", ".join(excluded)
+        )
+
+    lines = ["[사용 가능 시세: 미국 정규장]", *closes]
+    if not closes:
+        lines.append("종가 미확인. 정규장 마감 수치와 방향 분석을 생략하세요.")
+    if mode == "evening":
+        lines.extend(["[사용 가능 시세: 장중·선물]", *intraday])
+        if not intraday:
+            lines.append("장중 자료 없음. 프리마켓과 선물의 수치·방향을 쓰지 마세요.")
+
+    notice = ""
+    if excluded:
+        notice = f"미국 {expected} 정규장 마감 분석에서 다음 시세는 제외했습니다. " + ", ".join(excluded)
+        lines.append(f"[사용 금지] {notice}. 누락 안내는 시스템이 별도로 추가합니다.")
+    return "\n".join(lines) + "\n", notice
 
 
 def _format_fear_greed(market_data: dict) -> str:
@@ -389,21 +422,10 @@ def _format_news(news_list: list[dict], header: str) -> str:
     return text
 
 
-def _count_directions(market_data: dict) -> tuple[int, int]:
-    directions = [
-        v.get("direction", "")
-        for k, v in market_data.items()
-        if k != "fear_greed" and v and isinstance(v, dict)
-    ]
-    up = sum(1 for d in directions if "상승" in d)
-    down = sum(1 for d in directions if "하락" in d)
-    return up, down
-
-
 def _build_morning_prompt(
     korean_date: str,
     us_market_date: str,
-    market_data: dict,
+    market_text: str,
     news_list: list[dict],
     korean_datetime_str: str = "",
     ny_reference_str: str = "",
@@ -412,29 +434,16 @@ def _build_morning_prompt(
     market_text = (
         f"{_reference_time_block(korean_datetime_str, ny_reference_str)}"
         f"포스팅 작성 날짜(한국 시간): {korean_date}\n"
-        f"리뷰 대상 미국 증시 마감 날짜: {us_market_date}\n\n"
-        "[전일 마감 지수]\n"
+        f"미국 정규장 분석 대상일: {us_market_date}\n"
+        f"{market_text}"
     )
-    market_text += _format_market_lines(market_data)
-    market_text += _format_fear_greed(market_data)
-
     news_text = _format_news(news_list, "[전일 주요 뉴스]")
-
-    up_count, down_count = _count_directions(market_data)
-
-    if up_count > down_count:
-        hint = "전일 미국 시장은 전반적으로 상승 마감했습니다."
-    elif down_count > up_count:
-        hint = "전일 미국 시장은 전반적으로 하락 마감했습니다."
-    else:
-        hint = _pick_mixed_market_phrase(korean_date, "전일 미국 시장은")
 
     fact_block_text = f"\n{fact_reference_block}\n" if fact_reference_block else ""
 
     return (
         f"{market_text}"
         f"{news_text}\n"
-        f"[시장 요약] {hint}\n"
         f"{fact_block_text}\n"
         "위 데이터를 바탕으로 전일 미국 증시 마감 리뷰 "
         "블로그 포스팅을 작성하세요.\n"
@@ -445,7 +454,7 @@ def _build_morning_prompt(
 def _build_evening_prompt(
     korean_date: str,
     us_market_date: str,
-    market_data: dict,
+    market_text: str,
     news_list: list[dict],
     korean_datetime_str: str = "",
     ny_reference_str: str = "",
@@ -454,37 +463,24 @@ def _build_evening_prompt(
     market_text = (
         f"{_reference_time_block(korean_datetime_str, ny_reference_str)}"
         f"포스팅 작성 날짜(한국 시간): {korean_date}\n"
-        f"전일 미국 정규장 날짜: {us_market_date}\n\n"
-        "[현재 선물/프리마켓 지수]\n"
+        f"미국 정규장 분석 대상일: {us_market_date}\n"
+        f"{market_text}"
     )
-    market_text += _format_market_lines(market_data)
-    market_text += _format_fear_greed(market_data)
-
     news_text = _format_news(news_list, "[수집된 주요 뉴스 & 이슈]")
-
-    up_count, down_count = _count_directions(market_data)
-
-    if up_count > down_count:
-        premarket_hint = "프리마켓은 전반적으로 강세 흐름입니다."
-    elif down_count > up_count:
-        premarket_hint = "프리마켓은 전반적으로 약세 흐름입니다."
-    else:
-        premarket_hint = _pick_mixed_market_phrase(korean_date, "프리마켓은")
 
     fact_block_text = f"\n{fact_reference_block}\n" if fact_reference_block else ""
 
     return (
         f"{market_text}"
         f"{news_text}\n"
-        f"[프리마켓 요약] {premarket_hint}\n"
         f"{fact_block_text}\n"
         "위 데이터를 바탕으로 저녁 9시 블로그 포스팅을 "
         "작성하세요.\n\n"
         "작성 흐름:\n"
-        "1) 전일 미국 정규장 마감 리뷰\n"
+        "1) 종가가 확인된 경우에만 미국 정규장 마감 리뷰\n"
         "2) 애프터마켓 이후 현재 프리장까지 주요 이슈\n"
         "3) 오늘 밤 발표 예정 경제지표·기업실적\n"
-        "4) 현재 프리마켓/선물 동향\n"
+        "4) 시세가 제공된 프리마켓/선물 동향만 작성\n"
         "5) 오늘 밤 강세·약세 시나리오\n\n"
         "D+0이 아닌 항목은 오늘 밤 발표 예정이라고 "
         "표현하지 마세요.\n"
@@ -536,12 +532,15 @@ class ContentGenerator:
         _korean_datetime_str = korean_datetime_str or ""
         _ny_reference_str = ny_reference_str or ""
 
+        market_text, notice = _market_context(market_data, mode, _us_market_date)
+        market_text += _format_fear_greed(market_data)
+
         if mode == "evening":
             system = SYSTEM_EVENING
             prompt = _build_evening_prompt(
                 _korean_date,
                 _us_market_date,
-                market_data,
+                market_text,
                 news_list,
                 _korean_datetime_str,
                 _ny_reference_str,
@@ -552,7 +551,7 @@ class ContentGenerator:
             prompt = _build_morning_prompt(
                 _korean_date,
                 _us_market_date,
-                market_data,
+                market_text,
                 news_list,
                 _korean_datetime_str,
                 _ny_reference_str,
@@ -616,6 +615,10 @@ class ContentGenerator:
                 for _fix in _title_official_fixes + _content_official_fixes:
                     logger.warning(fact_reference.format_official_fix_log(_fix))
 
+                if notice:
+                    paragraph = f"<p><strong>시세 기준일 안내</strong> {escape(notice)}</p>"
+                    first, closing, rest = post["content"].partition("</p>")
+                    post["content"] = first + closing + paragraph + rest if closing else paragraph + first
                 post = self._prepend_toc(post)
 
                 return post
