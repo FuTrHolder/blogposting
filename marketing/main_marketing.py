@@ -459,6 +459,8 @@ def main():
     # ── 5. 발행용 공개 URL 확보 (GitHub Release 업로드) ──────────────────
     # Threads/Instagram Reels/Facebook Reels가 사용할 공개 URL
     logger.info("[5/7] 발행용 공개 URL 확보 중 (GitHub Release 업로드)...")
+    # Never trust a model-generated/stale carousel URL list.
+    content.pop("instagram_carousel_urls", None)
     try:
         if thumb_paths.get("threads"):
             url = dashboard_client.upload_media_get_public_url(
@@ -486,10 +488,8 @@ def main():
 
         # v7: 인스타그램 캐러셀 슬라이드 이미지들도 공개 URL 확보 (Instagram
         # Graph API는 로컬 파일을 받지 않고 공개 URL만 받으므로, 릴스/썸네일과
-        # 동일하게 GitHub Release에 업로드합니다). 슬라이드 중 일부만 업로드에
-        # 실패해도(예: 순간적인 네트워크 오류) 2장 이상만 확보되면 캐러셀
-        # 발행을 시도합니다 — InstagramPublisher가 2장 미만이면 자동으로
-        # 단일 이미지 방식으로 폴백합니다.
+        # 번호가 표시된 캐러셀은 모든 슬라이드 URL이 확보된 경우에만 발행합니다.
+        # 일부 누락 시 InstagramPublisher의 기존 단일 이미지 폴백을 사용합니다.
         carousel_local_paths = media_paths.get("instagram_carousel") or []
         if carousel_local_paths:
             carousel_urls = []
@@ -499,10 +499,11 @@ def main():
                 )
                 if url:
                     carousel_urls.append(url)
-            if len(carousel_urls) >= 2:
+            if len(carousel_urls) == len(carousel_local_paths) and len(carousel_urls) >= 2:
                 content["instagram_carousel_urls"] = carousel_urls
                 logger.info(f"  → 인스타그램 캐러셀 공개 URL {len(carousel_urls)}장 확보")
             else:
+                content.pop("instagram_carousel_urls", None)
                 logger.warning(
                     f"  → 인스타그램 캐러셀 URL {len(carousel_urls)}장만 확보돼 "
                     "단일 이미지 방식으로 폴백됩니다"
@@ -676,3 +677,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -42,6 +42,7 @@ from pathlib import Path
 
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageEnhance
+from .carousel_editorial import render_carousel_slide
 
 logger = logging.getLogger(__name__)
 
@@ -772,6 +773,7 @@ class SNSThumbnailGenerator:
         mode: str,
         timestamp: str = "",
         bg_image: "Image.Image | None" = None,
+        source_date: str = "",
     ) -> list[str]:
         """
         instagram_carousel(4~6개 슬라이드 배열)을 실제 이미지 파일들로
@@ -784,7 +786,9 @@ class SNSThumbnailGenerator:
         if not timestamp:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M")
 
-        if bg_image is None:
+        # Editorial mode uses the existing group background or locally rendered
+        # navy fallback; never adds an image-provider call.
+        if bg_image is None and len(slides) < 4:
             flux_prompt = "stock market finance chart"
             bg_image = self._generate_cf_bg(flux_prompt, mode, 1024, 1024, platform="instagram")
             if not bg_image:
@@ -795,10 +799,13 @@ class SNSThumbnailGenerator:
 
         for i, slide in enumerate(slides, start=1):
             try:
-                num = int(slide.get("slide") or i)
-                headline = slide.get("headline", "")
-                body = slide.get("body", "")
-                img = _build_carousel_slide(bg_image, headline, body, mode, num, total)
+                # Ignore model-controlled numbering: keep stable order & filenames.
+                num = i
+                if 4 <= total <= 6:
+                    img = render_carousel_slide(bg_image, slide, num, total, source_date)
+                else:
+                    img = _build_carousel_slide(bg_image, slide.get("headline", ""),
+                                                slide.get("body", ""), mode, num, total)
 
                 filename = f"carousel_instagram_{mode}_{timestamp}_{num:02d}.jpg"
                 path = os.path.join(self.output_dir, filename)
@@ -807,6 +814,13 @@ class SNSThumbnailGenerator:
                 logger.info(f"[instagram 캐러셀 {num}/{total}] 저장: {path}")
             except Exception as e:
                 logger.error(f"[instagram 캐러셀] 슬라이드 생성 실패: {e}", exc_info=True)
+                # All-or-nothing: never publish a numbered carousel with a missing slide.
+                for created in paths:
+                    try:
+                        os.remove(created)
+                    except OSError:
+                        pass
+                return []
 
         return paths
 
@@ -901,6 +915,7 @@ class SNSThumbnailGenerator:
                     mode=mode,
                     timestamp=timestamp,
                     bg_image=group_bg.get("instagram"),
+                    source_date=date_str if re.search(r"\d{2,4}[.\-/년]\d{1,2}[.\-/월]\d{1,2}", title) else "",
                 )
                 if carousel_paths:
                     paths["instagram_carousel"] = carousel_paths
@@ -909,3 +924,4 @@ class SNSThumbnailGenerator:
                 logger.error(f"[instagram 캐러셀] 전체 생성 실패: {e}", exc_info=True)
 
         return paths
+
