@@ -22,6 +22,7 @@ import logging
 import mimetypes
 import os
 import re
+from urllib.parse import urlsplit
 
 import requests
 
@@ -747,6 +748,25 @@ def push_blog_progress(
         return False
 
 
+def _is_carousel_cover_release_url(url: str) -> bool:
+    """Accept only this repository's preuploaded Instagram carousel cover."""
+    if not isinstance(url, str) or not url:
+        return False
+    owner, repo = _gh_owner_repo()
+    if not owner or not repo:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    prefix = f"/{owner}/{repo}/releases/download/{RELEASE_TAG}/"
+    if (parsed.scheme != "https" or parsed.netloc.lower() != "github.com"
+            or parsed.query or parsed.fragment or not parsed.path.startswith(prefix)):
+        return False
+    filename = parsed.path[len(prefix):]
+    return bool(re.fullmatch(r"carousel_instagram_(morning|evening)_\d{8}_\d{4}_01\.jpg", filename))
+
+
 def push_marketing_result(
     post_date: str,
     mode: str,
@@ -758,6 +778,7 @@ def push_marketing_result(
     thumbnail_path: str | None = None,
     video_path: str | None = None,
     blog_url: str = "",
+    thumbnail_public_url: str = "",
 ) -> bool:
     """
     플랫폼별 마케팅 발행 결과를 대시보드(D1)에 업로드합니다.
@@ -780,7 +801,12 @@ def push_marketing_result(
 
     thumbnail_url = ""
 
-    if thumbnail_path:
+    # Reuse the exact cover already uploaded for the successful Instagram carousel.
+    # Only allow this project's Release cover URL; never accept arbitrary external URLs.
+    if platform == "instagram" and status == "ok" and _is_carousel_cover_release_url(thumbnail_public_url):
+        thumbnail_url = thumbnail_public_url
+        logger.info("Instagram 대시보드 대표 이미지: 캐러셀 첫 장 공개 URL 재사용")
+    elif thumbnail_path:
         ext = os.path.splitext(thumbnail_path)[1] or ".jpg"
 
         thumbnail_url = _upload_asset(
@@ -868,3 +894,4 @@ def shorten_url(long_url: str) -> str:
 
     logger.warning("모든 단축 URL 서비스 실패 — 원본 URL 그대로 사용")
     return long_url
+

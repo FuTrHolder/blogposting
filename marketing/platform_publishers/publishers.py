@@ -1104,7 +1104,9 @@ class InstagramPublisher(PlatformPublisher):
         if len(valid_carousel) >= 2:
             result = self._publish_carousel(caption, valid_carousel)
             if result["status"] == "ok":
-                return result
+                # Explicit result metadata: generated carousel URLs alone do not
+                # prove that the carousel (rather than its fallback) was published.
+                return {**result, "media_type": "carousel"}
             logger.warning(f"Instagram 캐러셀 게시 실패, 단일 이미지로 전환: {result['message']}")
 
         image_url = self._resolve_image_url(content)
@@ -1412,3 +1414,4 @@ class PublisherDispatcher:
             time.sleep(1)
 
         return results
+
