@@ -174,8 +174,19 @@ def _push_results_to_dashboard(
             if isinstance(thread_items, list) and len(thread_items) >= 2:
                 content_text = "\n\n─────\n\n".join(str(t) for t in thread_items)
 
-        # 썸네일 경로
+        # 썸네일 경로: 실제 캐러셀 게시 성공 시에만 첫 장을 대표 이미지로 사용.
+        # 실제로 Meta에 전달했던 공개 URL을 다시 쓰고, 필요 시 동일 첫 장을 재업로드합니다.
         thumbnail_path = media_paths.get(thumb_key) if thumb_key else None
+        thumbnail_public_url = ""
+        if (platform == "instagram" and result.get("status") == "ok"
+                and result.get("media_type") == "carousel"):
+            carousel_paths = media_paths.get("instagram_carousel")
+            carousel_urls = content.get("instagram_carousel_urls")
+            thumbnail_path = (carousel_paths[0] if isinstance(carousel_paths, list)
+                              and carousel_paths and isinstance(carousel_paths[0], str) else None)
+            if (isinstance(carousel_urls, list) and len(carousel_urls) >= 2
+                    and isinstance(carousel_urls[0], str)):
+                thumbnail_public_url = carousel_urls[0]
 
         # 영상 경로 (플랫폼에 따라 쇼츠 vs 틱톡 구분)
         video_path = None
@@ -194,6 +205,7 @@ def _push_results_to_dashboard(
             url=result.get("url", ""),
             content_text=content_text,
             thumbnail_path=thumbnail_path,
+            thumbnail_public_url=thumbnail_public_url,
             video_path=video_path,
             blog_url=content.get("blog_url", ""),
         )
@@ -677,4 +689,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
