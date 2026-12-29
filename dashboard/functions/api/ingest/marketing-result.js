@@ -1,3 +1,4 @@
+import { readJson, inputFailure, validSlot, textField, optionalUrl, releaseAsset, publishedUrl, blogUrl as blogUrlValidator, PLATFORMS } from "../../../lib/security.js";
 // POST /api/ingest/marketing-result
 // GitHub Actions(marketing_automation.yml)가 채널별 발행 결과 + 미디어 URL(GitHub
 // Release 링크)을 JSON으로 전송하는 엔드포인트. X-Ingest-Secret 헤더로 검증합니다.
@@ -16,7 +17,7 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const body = await request.json();
+    const body = await readJson(request, 128 * 1024);
     const postDate = body.post_date;
     const mode = body.mode;
     const platform = body.platform;
@@ -28,8 +29,11 @@ export async function onRequestPost(context) {
     const videoUrl = body.video_url || "";
     const blogUrl = body.blog_url || "";
 
-    if (!postDate || !mode || !platform) {
-      return json({ error: "post_date, mode, platform은 필수입니다." }, 400);
+    if (!validSlot(postDate, mode) || !PLATFORMS.includes(platform) || !["ok", "skip", "error"].includes(status) ||
+        !textField(message, 8000) || !textField(contentText, 60000) ||
+        !optionalUrl(url, publishedUrl) || !optionalUrl(thumbnailUrl, value => releaseAsset(value, true)) ||
+        !optionalUrl(videoUrl, value => releaseAsset(value) && /\.(mp4|mov|webm)$/i.test(new URL(value).pathname)) || !optionalUrl(blogUrl, blogUrlValidator)) {
+      return json({ error: "마케팅 결과의 형식 또는 URL이 올바르지 않습니다." }, 400);
     }
 
     const id = `${postDate}_${mode}_${platform}`;
@@ -64,7 +68,7 @@ export async function onRequestPost(context) {
 
     return json({ ok: true, id });
   } catch (err) {
-    return json({ error: String(err) }, 500);
+    return inputFailure(err, json);
   }
 }
 

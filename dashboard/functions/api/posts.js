@@ -1,3 +1,4 @@
+import { validSlot } from "../../lib/security.js";
 // GET /api/posts            → 최근 포스트 목록 (탭 구성용)
 // GET /api/posts?date=&mode= → 특정 날짜/모드 포스트 상세
 
@@ -9,6 +10,7 @@ export async function onRequestGet(context) {
   const postDate = url.searchParams.get("date");
   const mode = url.searchParams.get("mode");
 
+  if ((postDate !== null || mode !== null) && !validSlot(postDate, mode)) return json({ error: "날짜·모드가 올바르지 않습니다." }, 400);
   try {
     if (!env.DB) {
       return json(
@@ -58,7 +60,7 @@ export async function onRequestGet(context) {
     // 깨지고, app.js에 catch가 없어 화면이 아무 안내 없이 빈 상태로 멈추는
     // 원인이었습니다. 항상 JSON + 상태코드로 응답해 프론트에서 원인을 표시할
     // 수 있게 합니다.
-    return json({ error: String(err) }, 500);
+    return json({ error: "서버 처리 중 오류가 발생했습니다." }, 500);
   }
 }
 

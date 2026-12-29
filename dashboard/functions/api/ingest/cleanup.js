@@ -1,3 +1,4 @@
+import { readJson, inputFailure } from "../../../lib/security.js";
 // POST /api/ingest/cleanup
 // GitHub Actions(cleanup_assets.yml)가 매일 호출하는 D1 데이터 정리 엔드포인트.
 // post_date가 보관 기간(기본 7일)보다 오래된 posts / marketing_results 행을 삭제해,
@@ -14,8 +15,9 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const body = await request.json().catch(() => ({}));
-    const retentionDays = Number(body.retention_days) > 0 ? Number(body.retention_days) : 7;
+    const body = await readJson(request, 8192);
+    const retentionDays = body.retention_days === undefined ? 7 : Number(body.retention_days);
+    if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650) return json({ error: "보관 기간은 1~3650일의 정수여야 합니다." }, 400);
 
     const cutoff = new Date();
     cutoff.setUTCDate(cutoff.getUTCDate() - retentionDays);
@@ -55,7 +57,7 @@ export async function onRequestPost(context) {
       deleted_marketing_results: marketingResult.meta?.changes ?? null,
     });
   } catch (err) {
-    return json({ error: String(err) }, 500);
+    return inputFailure(err, json);
   }
 }
 

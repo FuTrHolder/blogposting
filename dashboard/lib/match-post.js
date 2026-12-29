@@ -1,3 +1,4 @@
+import { readBounded } from "./security.js";
 const BLOG = "https://seedsup.tistory.com";
 const DAY = 86400000;
 const MARKER = /<!--\s*seedsup:([a-f0-9]{32})\s*-->/gi;
@@ -96,7 +97,8 @@ export async function findPublishedPost(post) {
     // Tistory serves text/xml and returns 406 if the Accept list excludes it.
     headers: { Accept: "application/rss+xml, application/xml, text/xml" },
     signal: AbortSignal.timeout(10000),
+    redirect: "error",
   });
   if (!feed.ok) throw new Error("티스토리 RSS 조회 실패 (HTTP " + feed.status + ")");
-  return matchPost(post, await feed.text());
+  return matchPost(post, new TextDecoder().decode(await readBounded(feed.body, 4 * 1024 * 1024)));
 }

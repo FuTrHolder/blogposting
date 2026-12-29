@@ -79,7 +79,7 @@ test("dashboard choice is bound to the current draft and feed; dispatch only onc
   });
   const run = (candidate_key, draft_id = id) => trigger({
     env, request: new Request("https://local.invalid/", {
-      method: "POST", body: JSON.stringify({ post_date: post.post_date, mode: post.mode, draft_id, candidate_key }),
+      method: "POST", headers: { "Content-Type": "application/json", Origin: "https://local.invalid" }, body: JSON.stringify({ post_date: post.post_date, mode: post.mode, draft_id, candidate_key }),
     }),
   });
   const pending = await (await run()).json();
