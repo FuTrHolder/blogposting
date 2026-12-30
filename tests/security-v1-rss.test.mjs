@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { draftId, findPublishedPost } from "../dashboard/lib/match-post.js";
 import { onRequestPost as trigger } from "../dashboard/functions/api/marketing-trigger.js";
 
@@ -135,9 +136,179 @@ test("GitHub connection failure reports uncertainty without retrying dispatch", 
   const res = await run();
   assert.equal(res.status, 502);
   const body = await res.json();
-  assert.equal(body.code, "GITHUB_DISPATCH");
-  assert.match(body.error, /재실행 전 GitHub Actions/);
+  assert.equal(body.code, "GITHUB_CONNECTION");
+  assert.equal(body.uncertain, true);
+  assert.match(body.error, /재실행을 차단/);
   assert.doesNotMatch(body.error, /raw token/);
   assert.equal(dispatched, 1);
+  assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "dispatch_unknown");
+  db.prepare("UPDATE marketing_progress SET updated_at = datetime('now', '-2 hours')").run();
+  assert.equal((await run()).status, 409);
+  assert.equal(dispatched, 1);
+});
+
+test("GitHub timeout is distinct from HTTP 504 and never retries", async t => {
+  const { run, db } = fixture(t);
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", ms => ms === 15000 ? AbortSignal.abort() : timeout(ms));
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === RSS) return response();
+    calls++;
+    opts.signal.throwIfAborted();
+  });
+  const res = await run();
+  assert.equal(res.status, 504);
+  assert.equal((await res.json()).code, "GITHUB_TIMEOUT");
+  assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "dispatch_unknown");
+  assert.equal((await run()).status, 409);
+  assert.equal(calls, 1);
+});
+
+for (const status of [301, 302, 307, 500, 502, 504, 200]) {
+  test(`GitHub HTTP ${status} is distinguished and locked without following or retrying`, async t => {
+    const { run, db } = fixture(t);
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (url, opts) => {
+      if (url === RSS) return response();
+      calls++;
+      assert.equal(url, DISPATCH);
+      assert.equal(opts.redirect, "manual");
+      return new Response("secret upstream body", { status, headers: { Location: "https://foreign.invalid/private" } });
+    });
+    const res = await run();
+    const body = await res.json();
+    assert.equal(body.code, status < 400 && status >= 300 ? "GITHUB_REDIRECT_BLOCKED" : "GITHUB_HTTP_UNCERTAIN");
+    assert.equal(body.status, status);
+    assert.equal(body.uncertain, true);
+    assert.doesNotMatch(JSON.stringify(body), /secret upstream|foreign.invalid/);
+    assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "dispatch_unknown");
+    assert.equal((await run()).status, 409);
+    assert.equal(calls, 1);
+  });
+}
+
+test("definitive GitHub rejection is actionable and no automatic retry occurs", async t => {
+  const { run, db } = fixture(t);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === RSS) return response();
+    calls++;
+    return new Response("sensitive provider body", { status: 401 });
+  });
+  const data = await (await run()).json();
+  assert.equal(data.code, "GITHUB_REJECTED");
+  assert.equal(data.status, 401);
+  assert.equal(data.uncertain, false);
+  assert.doesNotMatch(JSON.stringify(data), /sensitive provider body|fake-secret/);
   assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "failed");
+  assert.equal(calls, 1);
+});
+
+test("legacy V1.2 ambiguous failure and old pending/accepted locks cannot be retried automatically", async t => {
+  const { run, db } = fixture(t);
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, RSS);
+    return response();
+  });
+  for (const [status, message] of [
+    ["failed", "GitHub Actions 실행 요청 실패: HTTP 502"],
+    ["failed", "GitHub Actions 실행 요청 실패: HTTP 504"],
+    ["dispatch_pending", "pending"],
+    ["dispatch_accepted", "accepted"],
+  ]) {
+    db.prepare("INSERT OR REPLACE INTO marketing_progress(id,post_date,mode,status,message,updated_at) VALUES(?,?,?,?,?,datetime('now','-2 hours'))").run(post.id,post.post_date,post.mode,status,message);
+    assert.equal((await run()).status, 409);
+  }
+});
+
+test("concurrent requests send at most one dispatch; accepted lock survives queue delay", async t => {
+  const { run, db } = fixture(t);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === RSS) return response();
+    calls++;
+    await new Promise(r => setTimeout(r, 10));
+    return new Response(null, { status: 204 });
+  });
+  const results = await Promise.all([run(), run()]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  assert.equal(calls, 1);
+  assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "dispatch_accepted");
+  db.prepare("UPDATE marketing_progress SET updated_at = datetime('now', '-2 hours')").run();
+  assert.equal((await run()).status, 409);
+  assert.equal(calls, 1);
+});
+
+test("late failure cannot overwrite workflow progress received before the response", async t => {
+  const { run, db } = fixture(t);
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === RSS) return response();
+    db.prepare("UPDATE marketing_progress SET status='running',step=3,message='workflow progress'").run();
+    return new Response(null, { status: 502 });
+  });
+  assert.equal((await run()).status, 502);
+  const row = db.prepare("SELECT status,step,message FROM marketing_progress").get();
+  assert.equal(row.status, "running");
+  assert.equal(row.step, 3);
+  assert.equal(row.message, "workflow progress");
+});
+
+test("post-dispatch DB failure leaves fail-closed pending lock", async t => {
+  const { run, db, env } = fixture(t);
+  const original = env.DB.prepare;
+  env.DB.prepare = sql => {
+    if (sql.includes("UPDATE marketing_progress\n")) throw new Error("private database details");
+    return original(sql);
+  };
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === RSS) return response();
+    calls++;
+    return new Response(null, { status: 204 });
+  });
+  const result = await run();
+  assert.equal(result.status, 500);
+  const body = await result.json();
+  assert.equal(body.uncertain, true);
+  assert.doesNotMatch(JSON.stringify(body), /private database details/);
+  assert.equal(db.prepare("SELECT status FROM marketing_progress").get().status, "dispatch_pending");
+  assert.equal((await run()).status, 409);
+  assert.equal(calls, 1);
+});
+
+test("malformed repository environment fails before any network or state change", async t => {
+  const { run, env, count } = fixture(t);
+  env.GITHUB_OWNER = "owner/other";
+  t.mock.method(globalThis, "fetch", async () => assert.fail("must not fetch"));
+  const res = await run();
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).code, "GITHUB_CONFIG");
+  assert.equal(count(), 0);
+});
+
+test("dashboard restores uncertain locks from D1 without browser storage; other slots remain usable", async () => {
+  const button = { disabled: false };
+  const status = { textContent: "" };
+  const ctx = vm.createContext({
+    URL, console, localStorage: { getItem: () => null, removeItem() {} },
+    document: { readyState: "loading", addEventListener() {}, getElementById: id => id === "trigger-btn" ? button : status },
+  });
+  vm.runInContext(readFileSync(new URL("../dashboard/public/app.js", import.meta.url), "utf8"), ctx);
+  vm.runInContext(`
+    currentDate = "2026-12-30"; currentMode = "evening";
+    currentHasPost = true; currentDraftId = "fixture";
+    updateMarketingProgress = () => {};
+    fetchMarketingProgress = async (date, mode) =>
+      mode === "evening" ? {exists:true,status:"dispatch_unknown",message:"unknown"} : {exists:false,status:"idle"};
+  `, ctx);
+  await vm.runInContext("initMarketingProgress()", ctx);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /중복 실행/);
+  vm.runInContext('currentMode = "morning"', ctx);
+  await vm.runInContext("initMarketingProgress()", ctx);
+  assert.equal(button.disabled, false);
+  vm.runInContext('fetchMarketingProgress = async () => {throw Error("offline")}', ctx);
+  await vm.runInContext("initMarketingProgress()", ctx);
+  assert.equal(button.disabled, true);
 });
