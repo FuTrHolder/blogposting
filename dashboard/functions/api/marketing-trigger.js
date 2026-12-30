@@ -17,7 +17,7 @@ const STAGE_ERRORS = {
   rss_match: "티스토리 발행 글을 분석하지 못했습니다.",
   lock: "마케팅 실행 상태를 데이터베이스에 기록하지 못했습니다.",
   dispatch: "GitHub Actions 실행 요청을 확인하지 못했습니다. 재실행 전 Actions 기록을 확인하세요.",
-  dispatch_failure_record: "GitHub 요청 실패 상태를 저장하지 못했습니다. 재실행 전 Actions 기록을 확인하세요.",
+  dispatch_failure_record: "GitHub 요청 결과를 저장하지 못했습니다. 실행 여부 확인 전 재실행을 차단합니다. GitHub Actions 기록을 확인하세요.",
 };
 
 export async function onRequestPost(context) {
@@ -36,12 +36,12 @@ export async function onRequestPost(context) {
     }
 
     // ── 환경변수 확인 ───────────────────────────────────────────────────────
-    const rawToken = env.GH_DISPATCH_TOKEN || "";
-    const owner = env.GITHUB_OWNER || "";
-    const repo = env.GITHUB_REPO || "";
+    const token = (env.GH_DISPATCH_TOKEN || "").trim();
+    const owner = (env.GITHUB_OWNER || "").trim();
+    const repo = (env.GITHUB_REPO || "").trim();
 
     const missing = [];
-    if (!rawToken) missing.push("GH_DISPATCH_TOKEN");
+    if (!token) missing.push("GH_DISPATCH_TOKEN");
     if (!owner) missing.push("GITHUB_OWNER");
     if (!repo) missing.push("GITHUB_REPO");
 
@@ -57,15 +57,16 @@ export async function onRequestPost(context) {
       );
     }
 
-    // 앞뒤 공백/줄바꿈 제거
-    const token = rawToken.trim();
-    const hadWhitespace = token !== rawToken;
+    // Reject malformed configured path segments before any outbound request.
+    if (!/^[A-Za-z0-9-]{1,39}$/.test(owner) || !/^[A-Za-z0-9_.-]{1,100}$/.test(repo) || repo === "." || repo === "..") {
+      return json({ error: "GitHub 저장소 환경변수 형식을 확인하세요.", code: "GITHUB_CONFIG" }, 500);
+    }
 
     const progressId = `${postDate}_${mode}`;
 
     // GitHub Actions가 첫 번째 progress 신호를 보내기 전에
     // 브라우저가 새로고침되어도 "대기 중"으로 돌아가지 않도록
-    // D1에 먼저 step 0 / running 상태를 기록합니다.
+    // D1에 먼저 step 0 / dispatch_pending 상태를 기록합니다.
     if (!env.DB) {
       return json({ error: "D1 바인딩(DB)이 설정되지 않았습니다." }, 500);
     }
@@ -101,80 +102,97 @@ export async function onRequestPost(context) {
     }
 
     stage = "lock";
+    const attempt = "GitHub Actions 실행 요청 중... (" + crypto.randomUUID() + ")";
     const lock = await env.DB.prepare(
       `INSERT INTO marketing_progress
          (id, post_date, mode, step, status, message, updated_at)
-       SELECT ?1, ?2, ?3, 0, 'running', ?4, datetime('now')
+       SELECT ?1, ?2, ?3, 0, 'dispatch_pending', ?4, datetime('now')
        FROM posts WHERE id = ?1 AND title = ?5 AND content = ?6
        ON CONFLICT(id) DO UPDATE SET
          step = 0,
-         status = 'running',
+         status = 'dispatch_pending',
          message = excluded.message,
          updated_at = datetime('now')
-       WHERE marketing_progress.status != 'running'
-          OR marketing_progress.updated_at < datetime('now', '-35 minutes')`
+       WHERE marketing_progress.status NOT IN ('dispatch_pending', 'dispatch_unknown', 'dispatch_accepted')
+         AND NOT (marketing_progress.status = 'failed' AND COALESCE(marketing_progress.message, '') GLOB 'GitHub Actions 실행 요청 실패: HTTP 5[0-9][0-9]')
+         AND (marketing_progress.status != 'running'
+              OR marketing_progress.updated_at < datetime('now', '-35 minutes'))`
     )
-      .bind(progressId, postDate, mode, "GitHub Actions 실행 요청 중...", post.title, post.content)
+      .bind(progressId, postDate, mode, attempt, post.title, post.content)
       .run();
     if (!lock.meta.changes) {
-      return json({ error: "이미 실행 중이거나 원고가 변경되었습니다. 새로고침해 주세요." }, 409);
+      return json({ error: "이미 실행 중이거나 실행 여부가 불확실하거나 원고가 변경되었습니다. GitHub Actions와 진행 상태를 확인하세요.", code: "DISPATCH_LOCKED" }, 409);
     }
 
     // ── GitHub Actions 실행 ─────────────────────────────────────────────────
     stage = "dispatch";
-    const resp = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/dispatches`,
-      {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "Content-Type": "application/json",
-          "User-Agent": "blogposting-dashboard",
-        },
-        body: JSON.stringify({
-          event_type: "dashboard-marketing-trigger",
-          client_payload: {
-            post_date: postDate, mode, post_title: selected.title, post_url: selected.link,
+    const signal = AbortSignal.timeout(15000);
+    let resp;
+    let issue;
+    try {
+      resp = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/dispatches`,
+        {
+          method: "POST",
+          // Inspect the status only; never follow a redirect with the token.
+          redirect: "manual",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "blogposting-dashboard",
           },
-        }),
-      }
-    ).catch(() => new Response("GitHub 연결 실패", { status: 502 }));
+          body: JSON.stringify({
+            event_type: "dashboard-marketing-trigger",
+            client_payload: {
+              post_date: postDate, mode, post_title: selected.title, post_url: selected.link,
+            },
+          }),
+        }
+      );
+    } catch {
+      issue = signal.aborted
+        ? { code: "GITHUB_TIMEOUT", message: "GitHub 연결 시간(15초)을 초과했습니다.", http: 504 }
+        : { code: "GITHUB_CONNECTION", message: "Cloudflare에서 GitHub에 연결하지 못했습니다.", http: 502 };
+    }
+    // No response body or redirect Location is read, logged or returned.
+    if (resp?.body) void resp.body.cancel().catch(() => {});
+    const accepted = resp?.status === 204;
+    if (!issue && !accepted) {
+      const status = resp.status;
+      const rejected = [400, 401, 403, 404, 422, 429].includes(status);
+      const hints = {
+        401: "토큰의 만료 또는 취소 여부를 확인하세요.",
+        403: "토큰의 저장소 권한 또는 API 제한 여부를 확인하세요.",
+        404: "저장소 환경변수 및 토큰의 저장소 접근 권한을 확인하세요.",
+        422: "GitHub 요청 형식 또는 API 제한 여부를 확인하세요.",
+        429: "GitHub API 요청 제한을 확인하세요.",
+      };
+      const redirect = status >= 300 && status < 400;
+      issue = {
+        code: redirect ? "GITHUB_REDIRECT_BLOCKED" : rejected ? "GITHUB_REJECTED" : "GITHUB_HTTP_UNCERTAIN",
+        message: `GitHub 실행 요청 응답: HTTP ${status}.` +
+          (redirect ? " 주소 이동은 보안 정책으로 차단했습니다." : hints[status] ? " " + hints[status] : ""),
+        upstream: status, http: status === 504 ? 504 : 502, rejected,
+      };
+    }
+    const uncertain = !accepted && !issue.rejected;
+    const status = accepted ? "dispatch_accepted" : uncertain ? "dispatch_unknown" : "failed";
+    const message = accepted ? "GitHub 요청 접수(204). 실행 시작 신호를 기다립니다."
+      : issue.message + (uncertain ? " 실행 여부가 불확실하여 재실행을 차단합니다. GitHub Actions 기록을 확인하세요." : "");
+    // Compare-and-set: a callback can arrive before the HTTP response. Never
+    // overwrite its newer progress or a different attempt.
+    stage = "dispatch_failure_record";
+    await env.DB.prepare(
+      `UPDATE marketing_progress
+       SET status = ?1, message = ?2, updated_at = datetime('now')
+       WHERE id = ?3 AND status = 'dispatch_pending' AND message = ?4`
+    ).bind(status, message, progressId, attempt).run();
 
-    // ── GitHub dispatch 실패 ────────────────────────────────────────────────
-    if (!resp.ok) {
-      const errText = `GitHub Actions 실행 요청 실패: HTTP ${resp.status}`;
-
-      let hint = "";
-
-      if (resp.status === 401) {
-        // 보안: 토큰 값(일부 포함)은 절대 응답에 노출하지 않습니다.
-        hint =
-          (hadWhitespace
-            ? " → 토큰 앞뒤 공백/줄바꿈은 자동 제거했으나 여전히 실패했습니다. "
-            : " → ") +
-          `https://github.com/settings/tokens 에서 이 토큰이 아직 유효한지(만료/취소 여부) 확인하세요. ` +
-          `저장소(${owner}/${repo})가 조직 소유라면 해당 토큰의 SSO 인증(Authorize) 상태도 확인하세요.`;
-      } else if (resp.status === 404) {
-        hint =
-          ` → GITHUB_OWNER(${owner})/GITHUB_REPO(${repo}) 값이 정확한지, ` +
-          `토큰이 이 저장소에 대한 repo 스코프 권한을 가졌는지 확인하세요.`;
-      }
-
-      // D1에도 실패 상태 기록 (진행률이 running에 영구히 멈추는 것을 방지)
-      stage = "dispatch_failure_record";
-      await env.DB.prepare(
-        `UPDATE marketing_progress
-         SET status = 'failed', message = ?1, updated_at = datetime('now')
-         WHERE id = ?2`
-      )
-        .bind(`GitHub Actions 실행 요청 실패: HTTP ${resp.status}`, progressId)
-        .run();
-
-      if (resp.status === 502 || resp.status === 504) hint += " → 재실행 전 GitHub Actions 기록에서 이미 시작된 작업이 없는지 확인하세요.";
-      return json({ error: errText + hint, status: resp.status, code: "GITHUB_DISPATCH" }, 502);
+    if (!accepted) {
+      console.warn("[marketing-trigger]", issue.code, issue.upstream ?? "NO_HTTP_RESPONSE");
+      return json({ error: message, code: issue.code, status: issue.upstream, uncertain }, issue.http);
     }
 
     return json({ ok: true, post_date: postDate, mode, id: progressId, title: selected.title });
@@ -186,7 +204,7 @@ export async function onRequestPost(context) {
     if (err instanceof InputError) return inputFailure(err, json);
     // Never log or echo raw exception text, request bodies, or credentials.
     console.warn("[marketing-trigger]", "STAGE_" + stage.toUpperCase());
-    return json({ error: STAGE_ERRORS[stage], code: "STAGE_" + stage.toUpperCase() }, 500);
+    return json({ error: STAGE_ERRORS[stage], code: "STAGE_" + stage.toUpperCase(), uncertain: stage === "dispatch" || stage === "dispatch_failure_record" || stage === "lock" }, 500);
   }
 }
 
