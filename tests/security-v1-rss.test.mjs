@@ -13,12 +13,22 @@ const id = await draftId(post);
 const xml = `<rss><channel><item><title>검증용 발행 글</title><link>https://seedsup.tistory.com/1</link><pubDate>Wed, 30 Dec 2026 21:15:00 +0900</pubDate><description><![CDATA[<!-- seedsup:${id} -->본문]]></description></item></channel></rss>`;
 const response = () => new Response(xml, { headers: { "Content-Type": "text/xml" } });
 
+// SQLite locally does not implement D1's 50-byte LIKE/GLOB pattern limit.
+function checkD1LiteralPatterns(sql) {
+  for (const match of sql.matchAll(/\b(?:LIKE|GLOB)\s*'((?:''|[^'])*)'/gi)) {
+    if (Buffer.byteLength(match[1].replaceAll("''", "'"), "utf8") > 50) {
+      throw new Error("LIKE or GLOB pattern too complex: SQLITE_ERROR");
+    }
+  }
+}
+
 function fixture(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../dashboard/schema.sql", import.meta.url), "utf8"));
   db.prepare("INSERT INTO posts(id,post_date,mode,title,content) VALUES (?,?,?,?,?)").run(post.id, post.post_date, post.mode, post.title, post.content);
   const DB = { prepare(sql) {
+    checkD1LiteralPatterns(sql);
     const stmt = db.prepare(sql.replace(/\?(\d+)/g, ":p$1"));
     return { bind(...args) {
       const params = Object.fromEntries(args.map((x, i) => ["p" + (i + 1), x]));
@@ -212,8 +222,10 @@ test("legacy V1.2 ambiguous failure and old pending/accepted locks cannot be ret
     return response();
   });
   for (const [status, message] of [
+    ["failed", "GitHub Actions 실행 요청 실패: HTTP 500"],
     ["failed", "GitHub Actions 실행 요청 실패: HTTP 502"],
     ["failed", "GitHub Actions 실행 요청 실패: HTTP 504"],
+    ["failed", "GitHub Actions 실행 요청 실패: HTTP 599"],
     ["dispatch_pending", "pending"],
     ["dispatch_accepted", "accepted"],
   ]) {
@@ -311,4 +323,36 @@ test("dashboard restores uncertain locks from D1 without browser storage; other 
   vm.runInContext('fetchMarketingProgress = async () => {throw Error("offline")}', ctx);
   await vm.runInContext("initMarketingProgress()", ctx);
   assert.equal(button.disabled, true);
+});
+
+test("D1 50-byte pattern guard reproduces reported error and accepts ASCII status matcher", () => {
+  const old = "GitHub Actions 실행 요청 실패: HTTP 5[0-9][0-9]";
+  assert.equal(Buffer.byteLength(old, "utf8"), 53);
+  assert.throws(() => checkD1LiteralPatterns("SELECT 'fixture' GLOB '" + old + "'"), /pattern too complex/);
+  assert.doesNotThrow(() => checkD1LiteralPatterns("SELECT '502' GLOB '5[0-9][0-9]'"));
+  assert.doesNotThrow(() => checkD1LiteralPatterns("SELECT 'fixture' GLOB '" + "a".repeat(50) + "'"));
+  assert.throws(() => checkD1LiteralPatterns("SELECT 'fixture' LIKE '" + "a".repeat(51) + "'"), /pattern too complex/);
+});
+
+test("D1-compatible guard keeps exact legacy failures locked but allows reviewed or definite rejection states", async t => {
+  const { run, db } = fixture(t);
+  let dispatches = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === RSS) return response();
+    dispatches++;
+    return new Response(null, { status: 204 });
+  });
+  // Exercise every genuine 5xx legacy code, including both ends of the range.
+  for (let code = 500; code <= 599; code++) {
+    db.prepare("INSERT OR REPLACE INTO marketing_progress(id,post_date,mode,status,message) VALUES(?,?,?,?,?)")
+      .run(post.id, post.post_date, post.mode, "failed", "GitHub Actions 실행 요청 실패: HTTP " + code);
+    assert.equal((await run()).status, 409);
+  }
+  assert.equal(dispatches, 0);
+  // The prior user-approved review message should permit exactly one new dispatch.
+  db.prepare("UPDATE marketing_progress SET status='failed', message=? WHERE id=?").run(
+    "관리자 확인 완료: 기존 HTTP 502, 미실행 및 미게시 확인", post.id);
+  assert.equal((await run()).status, 200);
+  assert.equal((await run()).status, 409);
+  assert.equal(dispatches, 1);
 });
