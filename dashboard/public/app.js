@@ -111,6 +111,7 @@ let blogRunning = false;       // 현재 탭의 원고 작성이 진행 중인�
 let blogFailed = false;        // 현재 탭의 마지막 실행이 실패/중단되었는가
 let currentHasPost = null;     // null=확인 전, true/false=원고 존재 여부
 let triggerBlockedByBlog = false;
+let marketingDispatchBlocked = true; // until D1 state for this tab is verified
 const TRIGGER_BLOCK_NOTICE =
   "원고 작성이 진행 중이거나 실패했거나, 원고가 아직 없어 마케팅을 실행할 수 없습니다.";
 
@@ -129,6 +130,7 @@ function applyTriggerBlock() {
     return;
   }
 
+  if (marketingDispatchBlocked) { btn.disabled = true; return; }
   if (!triggerBlockedByBlog) return;
   triggerBlockedByBlog = false;
   btn.title = "";
@@ -584,6 +586,7 @@ function selectTab(postDate, mode, btn) {
 function resetPostView() {
   ++marketingProgressPollId;
   currentDraftId = null;
+  marketingDispatchBlocked = true;
   hidePostChoices();
   updateMarketingProgress(0, "idle", "마케팅 실행 대기 중");
   document.getElementById("trigger-status").textContent = "";
@@ -734,7 +737,7 @@ async function loadContent(postDate, mode) {
   currentDraftId = post.draft_id;
   const activeTarget = getMarketingProgressTarget();
   const busy = activeTarget?.post_date === postDate && activeTarget.mode === mode;
-  document.getElementById("trigger-btn").disabled = busy || !currentDraftId || blogFailed;
+  document.getElementById("trigger-btn").disabled = marketingDispatchBlocked || busy || !currentDraftId || blogFailed;
   currentBlogUrl = safeHttps(post?.blog_url, ["seedsup.tistory.com"]);
 
   // ── 제목 + 본문 HTML ─────────────────────────────────────────────────────
@@ -1372,6 +1375,29 @@ const MARKETING_PROGRESS_POLL_INTERVAL_MS = 3000;
 // 워크플로우 timeout(30분)보다 길게 신호가 없으면 중단된 것으로 간주
 const MARKETING_PROGRESS_STALE_MS = 35 * 60 * 1000;
 
+function dispatchNeedsReview(progress) {
+  return progress?.status === "dispatch_unknown" ||
+    (progress?.status === "failed" && /^GitHub Actions 실행 요청 실패: HTTP 5[0-9]{2}$/.test(progress.message || "")) ||
+    (["dispatch_pending", "dispatch_accepted"].includes(progress?.status) &&
+      Date.now() - parseSqliteUtc(progress.updated_at) > MARKETING_PROGRESS_STALE_MS);
+}
+
+function showDispatchReview(progress) {
+  marketingDispatchBlocked = true;
+  const msg = (progress?.message || "GitHub 요청 결과를 확인할 수 없습니다.") +
+    " · 중복 실행 방지를 위해 버튼을 잠갔습니다. Actions 기록을 확인하세요.";
+  updateMarketingProgress(progress?.step || 0, "failed", msg);
+  document.getElementById("trigger-status").textContent = msg;
+  document.getElementById("trigger-btn").disabled = true;
+}
+
+function allowMarketingTrigger() {
+  marketingDispatchBlocked = false;
+  const btn = document.getElementById("trigger-btn");
+  if (btn) btn.disabled = !currentDraftId || blogRunning || blogFailed || !currentHasPost;
+  applyTriggerBlock();
+}
+
 function isMarketingProgressStale(progress) {
   if (!progress || progress.status !== "running") return false;
   const age = Date.now() - parseSqliteUtc(progress.updated_at);
@@ -1393,6 +1419,7 @@ function handleStaleMarketingProgress(progress) {
   if (triggerButton) triggerButton.disabled = false;
 
   clearMarketingProgressTarget();
+  allowMarketingTrigger();
   applyTriggerBlock(); // 원고 작성 중/원고 없음이면 계속 비활성 유지
 }
 
@@ -1608,6 +1635,10 @@ async function pollMarketingProgress(
         return;
       }
 
+      if (dispatchNeedsReview(progress)) {
+        showDispatchReview(progress);
+        return;
+      }
       if (isMarketingProgressStale(progress)) {
         handleStaleMarketingProgress(progress);
         return;
@@ -1631,11 +1662,8 @@ async function pollMarketingProgress(
               "마케팅 워크플로우 완료. 결과를 불러오는 중...";
           }
 
-          if (triggerButton) {
-            triggerButton.disabled = false;
-          }
-
           clearMarketingProgressTarget();
+          allowMarketingTrigger();
 
           // 결과 D1 반영이 완료된 뒤 포스트 정보와
           // 마케팅 결과를 함께 다시 불러옵니다.
@@ -1670,11 +1698,8 @@ async function pollMarketingProgress(
                 : "마케팅 워크플로우 실행 중 오류가 발생했습니다.");
           }
 
-          if (triggerButton) {
-            triggerButton.disabled = false;
-          }
-
           clearMarketingProgressTarget();
+          allowMarketingTrigger();
 
           return;
         }
@@ -1726,6 +1751,7 @@ function startMarketingProgressPolling(
   // 기존 polling을 무효화합니다.
   ++marketingProgressPollId;
 
+  marketingDispatchBlocked = true;
   // 새 실행 대상을 저장합니다.
   setMarketingProgressTarget(
     postDate,
@@ -1752,116 +1778,32 @@ function startMarketingProgressPolling(
 
 async function initMarketingProgress() {
   const initialPollId = marketingProgressPollId;
-  const target =
-    getMarketingProgressTarget();
-
-  if (!target) {
-    return;
-  }
-
-  // 현재 선택된 탭과 실행 중인 작업이 다르면
-  // 해당 작업의 UI를 건드리지 않습니다.
-  if (
-    currentDate !== target.post_date ||
-    currentMode !== target.mode
-  ) {
-    return;
-  }
-
+  const postDate = currentDate;
+  const mode = currentMode;
+  if (!postDate || !mode) return;
   try {
-    const progress =
-      await fetchMarketingProgress(
-        target.post_date,
-        target.mode
-      );
-
+    const progress = await fetchMarketingProgress(postDate, mode);
     if (initialPollId !== marketingProgressPollId) return;
-    if (
-      !progress ||
-      !progress.exists
-    ) {
+    if (dispatchNeedsReview(progress)) {
+      showDispatchReview(progress);
       return;
     }
-
     if (isMarketingProgressStale(progress)) {
       handleStaleMarketingProgress(progress);
       return;
     }
-
-    updateMarketingProgress(
-      progress.step,
-      progress.status,
-      progress.message
-    );
-
-    const triggerButton =
-      document.getElementById(
-        "trigger-btn"
-      );
-
-    if (
-      progress.status === "running"
-    ) {
-      if (triggerButton) {
-        triggerButton.disabled = true;
-      }
-
-      const statusElement =
-        document.getElementById(
-          "trigger-status"
-        );
-
-      if (statusElement) {
-        statusElement.textContent =
-          progress.message ||
-          "마케팅 워크플로우 실행 중...";
-      }
-
-      startMarketingProgressPolling(
-        target.post_date,
-        target.mode
-      );
-
+    if (progress?.exists) updateMarketingProgress(progress.step, progress.status, progress.message);
+    if (["running", "dispatch_pending", "dispatch_accepted"].includes(progress?.status)) {
+      marketingDispatchBlocked = true;
+      startMarketingProgressPolling(postDate, mode);
       return;
     }
-
-    if (
-      progress.status === "completed"
-    ) {
-      if (triggerButton) {
-        triggerButton.disabled = false;
-      }
-
-      clearMarketingProgressTarget();
-
-      return;
-    }
-
-    if (
-      ["failed", "skipped"].includes(progress.status)
-    ) {
-      if (triggerButton) {
-        triggerButton.disabled = false;
-      }
-
-      clearMarketingProgressTarget();
-
-      return;
-    }
-
-  } catch (err) {
+    const target = getMarketingProgressTarget();
+    if (target?.post_date === postDate && target.mode === mode) clearMarketingProgressTarget();
+    allowMarketingTrigger();
+  } catch {
     if (initialPollId !== marketingProgressPollId) return;
-    console.warn(
-      "마케팅 진행률 복원 실패:",
-      err
-    );
-
-    // 일시적인 네트워크 오류일 수 있으므로
-    // 기존 실행 대상은 삭제하지 않습니다.
-    startMarketingProgressPolling(
-      target.post_date,
-      target.mode
-    );
+    showDispatchReview({ message: "진행 상태 조회 실패. 새로고침하여 확인하세요." });
   }
 }
 
@@ -1908,12 +1850,13 @@ function initMarketingTrigger() {
   if (!button || !form) return;
 
   async function run(candidateKey) {
-    if (!currentDraftId || blogRunning || blogFailed || !currentHasPost) return;
+    if (marketingDispatchBlocked || !currentDraftId || blogRunning || blogFailed || !currentHasPost) return;
     const postDate = currentDate;
     const mode = currentMode;
     const draft = currentDraftId;
     const requestId = ++marketingProgressPollId;
     hidePostChoices();
+    marketingDispatchBlocked = true;
     button.disabled = true;
     status.textContent = "";
     updateMarketingProgress(0, "running", "티스토리 발행 글 확인 중…");
@@ -1928,13 +1871,20 @@ function initMarketingTrigger() {
       // Middleware may return a non-JSON authentication or origin error.
       const data = await response.json().catch(() => null);
       if (requestId !== marketingProgressPollId || currentDraftId !== draft) return;
-      if (!data) throw new Error(`마케팅 실행 응답을 확인하지 못했습니다 (HTTP ${response.status}).`);
+      if (!data) { showDispatchReview({ message: `마케팅 실행 응답을 확인하지 못했습니다 (HTTP ${response.status}).` }); return; }
       if (!response.ok || !data.ok) {
-        throw new Error(data.error || "마케팅 실행 요청에 실패했습니다.");
+        if (data.uncertain || data.code === "DISPATCH_LOCKED") {
+          showDispatchReview({ message: data.error });
+          return;
+        }
+        updateMarketingProgress(0, "failed", data.error || "마케팅 실행 요청에 실패했습니다.");
+        allowMarketingTrigger();
+        return;
       }
       if (data.selection_required) {
         updateMarketingProgress(0, "idle", "자동으로 글을 확정할 수 없어 배포를 보류했습니다.");
         showPostChoices(data.candidates);
+        marketingDispatchBlocked = false; // permit selecting a candidate, not a dispatched request
         return;
       }
       updateMarketingProgress(0, "running", "마케팅 실행 요청 완료");
@@ -1942,9 +1892,7 @@ function initMarketingTrigger() {
       startMarketingProgressPolling(postDate, mode);
     } catch (err) {
       if (requestId !== marketingProgressPollId) return;
-      updateMarketingProgress(0, "failed", err.message);
-      button.disabled = false;
-      applyTriggerBlock();
+      showDispatchReview({ message: "대시보드 요청 결과를 확인하지 못했습니다." });
     }
   }
 
@@ -1960,8 +1908,7 @@ function initMarketingTrigger() {
   document.getElementById("match-cancel").addEventListener("click", () => {
     hidePostChoices();
     updateMarketingProgress(0, "idle", "선택을 취소했습니다.");
-    button.disabled = false;
-    applyTriggerBlock();
+    allowMarketingTrigger();
   });
 }
 
