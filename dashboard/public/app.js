@@ -55,6 +55,31 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+// Database values are not trusted as navigable URLs, including older rows.
+function safeHttps(value, hosts) {
+  if (typeof value !== "string" || value.length > 4096) return "";
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:" || u.username || u.password || u.port || !hosts.includes(u.hostname)) return "";
+    return u.href;
+  } catch { return ""; }
+}
+function safeMedia(value, imageOnly = false) {
+  const safe = safeHttps(value, ["github.com"]);
+  if (!safe) return "";
+  const u = new URL(safe);
+  const base = "/futrholder/blogposting/releases/download/dashboard-assets/";
+  if (!u.pathname.toLowerCase().startsWith(base) || u.search || u.hash) return "";
+  const file = u.pathname.slice(base.length);
+  const ext = imageOnly ? /\.(png|jpe?g|gif|webp)$/i : /\.(png|jpe?g|gif|webp|mp4|mov|webm)$/i;
+  return /^[a-zA-Z0-9_.-]{1,240}$/.test(file) && ext.test(file) ? safe : "";
+}
+function safePublished(value) {
+  return safeMedia(value) || safeHttps(value, ["www.youtube.com", "youtube.com", "youtu.be", "www.facebook.com", "facebook.com",
+    "www.instagram.com", "instagram.com", "www.threads.net", "threads.net", "www.threads.com", "threads.com",
+    "www.tiktok.com", "tiktok.com"]);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 블로그 원고 작성 진행 상황 (원고 패널 상단) + 탭 자동 동기화
 //  - GET /api/blog-progress : 선택한 탭의 진행률/실패 로그 (실행 중에는 3초마다 갱신)
@@ -202,8 +227,8 @@ function renderBlogProgress(p, stale) {
         "상세 로그가 기록되지 않았습니다. 아래 GitHub Actions 실행 페이지에서 확인하세요.";
     }
     if (runLink) {
-      const url = String(p.run_url || "");
-      if (url.startsWith("https://github.com/")) {
+      const url = safeHttps(p.run_url, ["github.com"]);
+      if (url) {
         runLink.href = url;
         runLink.hidden = false;
       } else {
@@ -710,7 +735,7 @@ async function loadContent(postDate, mode) {
   const activeTarget = getMarketingProgressTarget();
   const busy = activeTarget?.post_date === postDate && activeTarget.mode === mode;
   document.getElementById("trigger-btn").disabled = busy || !currentDraftId || blogFailed;
-  currentBlogUrl = post?.blog_url || "";
+  currentBlogUrl = safeHttps(post?.blog_url, ["seedsup.tistory.com"]);
 
   // ── 제목 + 본문 HTML ─────────────────────────────────────────────────────
 
@@ -829,7 +854,7 @@ async function loadContent(postDate, mode) {
     document.getElementById("thumb-copy-btn");
 
   currentThumbnailUrl =
-    post?.thumbnail_url || "";
+    safeMedia(post?.thumbnail_url, true);
 
   if (currentThumbnailUrl) {
     if (img) {
@@ -1078,7 +1103,8 @@ async function loadMarketing(postDate, mode) {
     return;
   }
 
-  results.forEach((r) => {
+  results.forEach((raw) => {
+    const r = { ...raw, video_url: safeMedia(raw.video_url), thumbnail_url: safeMedia(raw.thumbnail_url, true), url: safePublished(raw.url) };
     if (r.platform === "kakao") return;
 
     const card =
@@ -1863,7 +1889,8 @@ function showPostChoices(candidates) {
     detail.textContent = item.published + " KST · " +
       (item.exact ? "원고 ID 일치" : "본문 유사도 " + Math.round(item.score * 100) + "%");
     const article = document.createElement("a");
-    article.href = item.link;
+    const safeLink = safeHttps(item.link, ["seedsup.tistory.com"]);
+    if (safeLink) article.href = safeLink;
     article.target = "_blank";
     article.rel = "noopener noreferrer";
     article.textContent = "원문 확인";

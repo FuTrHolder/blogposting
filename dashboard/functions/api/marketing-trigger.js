@@ -7,18 +7,20 @@
 //   GITHUB_OWNER      : 예) FuTrHolder
 //   GITHUB_REPO       : 예) blogposting
 
+import { readJson, inputFailure, validSlot, sameOrigin } from "../../lib/security.js";
 import { draftId, findPublishedPost } from "../../lib/match-post.js";
 
 export async function onRequestPost(context) {
   const { request, env } = context;
 
   try {
-    const body = await request.json().catch(() => ({}));
+    if (!sameOrigin(request)) return json({ error: "다른 출처의 요청은 허용되지 않습니다." }, 403);
+    const body = await readJson(request, 8192);
 
     const postDate = body.post_date;
     const mode = body.mode;
 
-    if (typeof postDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(postDate) || !["morning", "evening"].includes(mode)) {
+    if (!validSlot(postDate, mode) || typeof body.draft_id !== "string" || body.draft_id.length > 128 || (body.candidate_key !== undefined && (typeof body.candidate_key !== "string" || body.candidate_key.length > 128))) {
       return json({ error: "post_date, mode는 필수입니다." }, 400);
     }
 
@@ -108,6 +110,8 @@ export async function onRequestPost(context) {
       `https://api.github.com/repos/${owner}/${repo}/dispatches`,
       {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/vnd.github+json",
@@ -124,7 +128,7 @@ export async function onRequestPost(context) {
 
     // ── GitHub dispatch 실패 ────────────────────────────────────────────────
     if (!resp.ok) {
-      const errText = await resp.text();
+      const errText = `GitHub Actions 실행 요청 실패: HTTP ${resp.status}`;
 
       let hint = "";
 
@@ -156,7 +160,7 @@ export async function onRequestPost(context) {
 
     return json({ ok: true, post_date: postDate, mode, id: progressId, title: selected.title });
   } catch (err) {
-    return json({ error: String(err) }, 500);
+    return inputFailure(err, json);
   }
 }
 

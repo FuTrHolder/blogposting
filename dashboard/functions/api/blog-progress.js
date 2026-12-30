@@ -1,3 +1,4 @@
+import { validSlot } from "../../lib/security.js";
 // GET /api/blog-progress?date=YYYY-MM-DD&mode=morning
 // 블로그 원고 작성 워크플로우의 현재 진행 상태를 반환합니다. (Basic Auth 보호 대상)
 // 테이블이 아직 없어도(schema.sql 미적용) 대시보드가 깨지지 않도록 exists:false 로 응답합니다.
@@ -8,7 +9,7 @@ export async function onRequestGet(context) {
   const postDate = url.searchParams.get("date");
   const mode = url.searchParams.get("mode");
 
-  if (!postDate || !mode) {
+  if (!validSlot(postDate, mode)) {
     return json({ error: "date, mode는 필수입니다." }, 400);
   }
 

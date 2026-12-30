@@ -1,3 +1,4 @@
+import { validDate, readBounded } from "../../lib/security.js";
 // GET /api/calendar?days=7
 // GET /api/calendar?from=2026-08-21&to=2026-08-28
 //
@@ -229,39 +230,26 @@ const BROWSER_HEADERS = {
 export async function onRequestGet(context) {
   const url = new URL(context.request.url);
 
-  const cache = caches.default;
-
-  const cacheKey = new Request(url.toString(), {
-    method: "GET",
-  });
-
-  const hit = await cache.match(cacheKey);
-
-  if (hit) {
-    return withCors(hit);
-  }
-
   const fromParam = url.searchParams.get("from");
   const toParam = url.searchParams.get("to");
+  const daysParam = url.searchParams.get("days");
+  const days = daysParam === null ? 7 : Number(daysParam);
+  const from = fromParam ?? formatYmdKst();
+  if (!validDate(from) || (toParam !== null && !validDate(toParam)) ||
+      !Number.isInteger(days) || days < 1 || days > 31)
+    return withCors(json({ error: "날짜 형식 또는 조회 기간이 올바르지 않습니다." }, 400));
+  const to = toParam ?? addDaysYmd(from, days - 1);
+  const span = (Date.parse(to + "T00:00:00Z") - Date.parse(from + "T00:00:00Z")) / 86400000;
+  if (!validDate(to) || span < 0 || span > 30)
+    return withCors(json({ error: "조회 기간은 최대 31일입니다." }, 400));
 
-  const requestedDays = Number(
-    url.searchParams.get("days") || 7
-  );
-
-  const days =
-    Number.isFinite(requestedDays) && requestedDays > 0
-      ? Math.min(requestedDays, 31)
-      : 7;
-
-  const from =
-    fromParam || formatYmdKst();
-
-  const to =
-    toParam ||
-    addDaysYmd(
-      from,
-      Math.max(0, days - 1)
-    );
+  const cache = caches.default;
+  const canonical = new URL(url.origin + url.pathname);
+  canonical.searchParams.set("from", from);
+  canonical.searchParams.set("to", to);
+  const cacheKey = new Request(canonical.href, { method: "GET" });
+  const hit = await cache.match(cacheKey);
+  if (hit) return withCors(hit);
 
   let events = [];
 
@@ -293,6 +281,7 @@ export async function onRequestGet(context) {
       const res = await fetch(
         FF_JSON,
         {
+          signal: AbortSignal.timeout(12000),
           headers: {
             ...BROWSER_HEADERS,
             Accept: "application/json",
@@ -302,7 +291,7 @@ export async function onRequestGet(context) {
 
       if (res.ok) {
         events = parseFfJson(
-          await res.json(),
+          JSON.parse(new TextDecoder().decode(await readBounded(res.body, 4 * 1024 * 1024))),
           from,
           to
         );
@@ -469,6 +458,7 @@ async function fetchInvesting(
       INVESTING,
       {
         method: "POST",
+        signal: AbortSignal.timeout(12000),
 
         headers: {
           ...BROWSER_HEADERS,
@@ -494,7 +484,7 @@ async function fetchInvesting(
   }
 
   const payload =
-    await res.json();
+    JSON.parse(new TextDecoder().decode(await readBounded(res.body, 4 * 1024 * 1024)));
 
   if (
     !payload ||

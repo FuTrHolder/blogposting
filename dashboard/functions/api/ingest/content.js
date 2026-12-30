@@ -1,3 +1,4 @@
+import { readJson, inputFailure, validSlot, textField, optionalUrl, releaseAsset } from "../../../lib/security.js";
 // POST /api/ingest/content
 // GitHub Actions(daily_email.yml)가 블로그 본문 + 썸네일 URL(GitHub Release 링크)을
 // JSON으로 전송하는 엔드포인트. 제목·본문·태그·썸네일은 항상 한 세트로 통째로 교체됩니다
@@ -12,7 +13,7 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const body = await request.json();
+    const body = await readJson(request, 512 * 1024);
     const postDate = body.post_date;
     const mode = body.mode;
     const title = body.title || "";
@@ -20,8 +21,10 @@ export async function onRequestPost(context) {
     const tags = Array.isArray(body.tags) ? body.tags : [];
     const thumbnailUrl = body.thumbnail_url || "";
 
-    if (!postDate || !mode) {
-      return json({ error: "post_date, mode는 필수입니다." }, 400);
+    if (!validSlot(postDate, mode) || !textField(title, 2000, true) || !textField(content, 300000, true) ||
+        !Array.isArray(body.tags) || tags.length > 100 || tags.some(tag => !textField(tag, 200, true)) ||
+        !optionalUrl(thumbnailUrl, url => releaseAsset(url, true))) {
+      return json({ error: "원고 날짜·모드·제목·본문·태그 또는 이미지 URL이 올바르지 않습니다." }, 400);
     }
 
     const id = `${postDate}_${mode}`;
@@ -40,7 +43,7 @@ export async function onRequestPost(context) {
 
     return json({ ok: true, id, thumbnail_url: thumbnailUrl });
   } catch (err) {
-    return json({ error: String(err) }, 500);
+    return inputFailure(err, json);
   }
 }
 

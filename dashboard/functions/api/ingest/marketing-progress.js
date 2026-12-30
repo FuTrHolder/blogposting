@@ -1,3 +1,4 @@
+import { readJson, inputFailure, validSlot, textField } from "../../../lib/security.js";
 // POST /api/ingest/marketing-progress
 //
 // GitHub Actions의 marketing/main_marketing.py가
@@ -17,7 +18,7 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const body = await request.json();
+    const body = await readJson(request, 128 * 1024);
 
     const postDate = body.post_date;
     const mode = body.mode;
@@ -26,7 +27,7 @@ export async function onRequestPost(context) {
     const status = String(body.status || "running").toLowerCase();
     const message = body.message || "";
 
-    if (!postDate || !mode) {
+    if (!validSlot(postDate, mode) || !textField(message, 8000)) {
       return json(
         {
           error: "post_date, mode는 필수입니다.",
@@ -91,12 +92,7 @@ export async function onRequestPost(context) {
       message,
     });
   } catch (err) {
-    return json(
-      {
-        error: String(err),
-      },
-      500
-    );
+    return inputFailure(err, json);
   }
 }
 

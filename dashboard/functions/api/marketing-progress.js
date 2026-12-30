@@ -1,3 +1,4 @@
+import { validSlot } from "../../lib/security.js";
 // GET /api/marketing-progress?date=YYYY-MM-DD&mode=morning
 //
 // 현재 마케팅 워크플로우의 진행 상태를 반환합니다.
@@ -10,7 +11,7 @@ export async function onRequestGet(context) {
   const postDate = url.searchParams.get("date");
   const mode = url.searchParams.get("mode");
 
-  if (!postDate || !mode) {
+  if (!validSlot(postDate, mode)) {
     return json(
       {
         error: "date, mode는 필수입니다.",
@@ -65,7 +66,7 @@ export async function onRequestGet(context) {
   } catch (err) {
     return json(
       {
-        error: String(err),
+        error: "서버 처리 중 오류가 발생했습니다.",
       },
       500
     );

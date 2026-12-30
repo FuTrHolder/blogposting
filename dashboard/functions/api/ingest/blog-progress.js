@@ -1,3 +1,4 @@
+import { readJson, inputFailure, validSlot, optionalUrl, httpsUrl } from "../../../lib/security.js";
 // POST /api/ingest/blog-progress
 //
 // GitHub Actions(daily_post.yml)와 main.py가 블로그 원고 작성 단계마다 호출합니다.
@@ -18,18 +19,18 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const body = await request.json();
+    const body = await readJson(request, 128 * 1024);
 
     const postDate = String(body.post_date || "");
     const mode = String(body.mode || "");
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(postDate) || !["morning", "evening"].includes(mode)) {
+    if (!validSlot(postDate, mode)) {
       return json({ error: "post_date(YYYY-MM-DD), mode(morning|evening)가 올바르지 않습니다." }, 400);
     }
 
     let step = Number(body.step);
     if (!Number.isFinite(step)) step = 0;
-    step = Math.min(7, Math.floor(step));
+    step = Math.max(-1, Math.min(7, Math.floor(step)));
 
     const status = String(body.status || "running").toLowerCase();
     if (!["running", "completed", "failed"].includes(status)) {
@@ -42,6 +43,7 @@ export async function onRequestPost(context) {
     const errorStep = String(body.error_step || "").slice(0, 200);
     const errorLog = String(body.error_log || "").slice(-MAX_LOG); // 끝부분(실패 직전)을 보존
     const runUrl = String(body.run_url || "").slice(0, 500);
+    if (!optionalUrl(runUrl, value => httpsUrl(value, ["github.com"]))) return json({ error: "실행 URL이 올바르지 않습니다." }, 400);
     const keep = body.keep_existing_error ? 1 : 0;
 
     const id = `${postDate}_${mode}`;
@@ -66,7 +68,7 @@ export async function onRequestPost(context) {
 
     return json({ ok: true, id, step, status });
   } catch (err) {
-    return json({ error: String(err) }, 500);
+    return inputFailure(err, json);
   }
 }
 
