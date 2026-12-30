@@ -103,6 +103,8 @@ export async function onRequestPost(context) {
 
     stage = "lock";
     const attempt = "GitHub Actions 실행 요청 중... (" + crypto.randomUUID() + ")";
+    // D1 limits LIKE/GLOB patterns to 50 UTF-8 bytes. Compare the exact
+    // Korean legacy prefix separately, and use only the 11-byte ASCII pattern.
     const lock = await env.DB.prepare(
       `INSERT INTO marketing_progress
          (id, post_date, mode, step, status, message, updated_at)
@@ -114,7 +116,9 @@ export async function onRequestPost(context) {
          message = excluded.message,
          updated_at = datetime('now')
        WHERE marketing_progress.status NOT IN ('dispatch_pending', 'dispatch_unknown', 'dispatch_accepted')
-         AND NOT (marketing_progress.status = 'failed' AND COALESCE(marketing_progress.message, '') GLOB 'GitHub Actions 실행 요청 실패: HTTP 5[0-9][0-9]')
+         AND NOT (marketing_progress.status = 'failed'
+           AND substr(COALESCE(marketing_progress.message, ''), 1, length('GitHub Actions 실행 요청 실패: HTTP ')) = 'GitHub Actions 실행 요청 실패: HTTP '
+           AND substr(COALESCE(marketing_progress.message, ''), length('GitHub Actions 실행 요청 실패: HTTP ') + 1) GLOB '5[0-9][0-9]')
          AND (marketing_progress.status != 'running'
               OR marketing_progress.updated_at < datetime('now', '-35 minutes'))`
     )
