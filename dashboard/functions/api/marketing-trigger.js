@@ -7,11 +7,22 @@
 //   GITHUB_OWNER      : 예) FuTrHolder
 //   GITHUB_REPO       : 예) blogposting
 
-import { readJson, inputFailure, validSlot, sameOrigin } from "../../lib/security.js";
-import { draftId, findPublishedPost } from "../../lib/match-post.js";
+import { InputError, readJson, inputFailure, validSlot, sameOrigin } from "../../lib/security.js";
+import { PublishedFeedError, draftId, findPublishedPost } from "../../lib/match-post.js";
+
+const STAGE_ERRORS = {
+  request: "마케팅 실행 요청을 처리하지 못했습니다.",
+  draft_db: "대시보드 원고를 데이터베이스에서 조회하지 못했습니다.",
+  draft_id: "원고 식별 정보를 확인하지 못했습니다.",
+  rss_match: "티스토리 발행 글을 분석하지 못했습니다.",
+  lock: "마케팅 실행 상태를 데이터베이스에 기록하지 못했습니다.",
+  dispatch: "GitHub Actions 실행 요청을 확인하지 못했습니다. 재실행 전 Actions 기록을 확인하세요.",
+  dispatch_failure_record: "GitHub 요청 실패 상태를 저장하지 못했습니다. 재실행 전 Actions 기록을 확인하세요.",
+};
 
 export async function onRequestPost(context) {
   const { request, env } = context;
+  let stage = "request";
 
   try {
     if (!sameOrigin(request)) return json({ error: "다른 출처의 요청은 허용되지 않습니다." }, 403);
@@ -59,6 +70,7 @@ export async function onRequestPost(context) {
       return json({ error: "D1 바인딩(DB)이 설정되지 않았습니다." }, 500);
     }
 
+    stage = "draft_db";
     const post = await env.DB.prepare(
       "SELECT id, post_date, mode, title, content FROM posts WHERE id = ?1"
     ).bind(progressId).first();
@@ -66,10 +78,12 @@ export async function onRequestPost(context) {
       return json({ error: "선택한 탭에 배포할 원고가 없습니다." }, 404);
     }
 
+    stage = "draft_id";
     if (body.draft_id !== await draftId(post)) {
       return json({ error: "원고가 변경되었습니다. 새로고침 후 다시 확인하세요." }, 409);
     }
 
+    stage = "rss_match";
     const match = await findPublishedPost(post);
     let selected = match.selected;
     if (body.candidate_key) {
@@ -86,6 +100,7 @@ export async function onRequestPost(context) {
       return json({ ok: true, selection_required: true, candidates: match.candidates });
     }
 
+    stage = "lock";
     const lock = await env.DB.prepare(
       `INSERT INTO marketing_progress
          (id, post_date, mode, step, status, message, updated_at)
@@ -106,6 +121,7 @@ export async function onRequestPost(context) {
     }
 
     // ── GitHub Actions 실행 ─────────────────────────────────────────────────
+    stage = "dispatch";
     const resp = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/dispatches`,
       {
@@ -115,6 +131,7 @@ export async function onRequestPost(context) {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
           "User-Agent": "blogposting-dashboard",
         },
         body: JSON.stringify({
@@ -147,6 +164,7 @@ export async function onRequestPost(context) {
       }
 
       // D1에도 실패 상태 기록 (진행률이 running에 영구히 멈추는 것을 방지)
+      stage = "dispatch_failure_record";
       await env.DB.prepare(
         `UPDATE marketing_progress
          SET status = 'failed', message = ?1, updated_at = datetime('now')
@@ -155,12 +173,20 @@ export async function onRequestPost(context) {
         .bind(`GitHub Actions 실행 요청 실패: HTTP ${resp.status}`, progressId)
         .run();
 
-      return json({ error: errText + hint, status: resp.status }, 502);
+      if (resp.status === 502 || resp.status === 504) hint += " → 재실행 전 GitHub Actions 기록에서 이미 시작된 작업이 없는지 확인하세요.";
+      return json({ error: errText + hint, status: resp.status, code: "GITHUB_DISPATCH" }, 502);
     }
 
     return json({ ok: true, post_date: postDate, mode, id: progressId, title: selected.title });
   } catch (err) {
-    return inputFailure(err, json);
+    if (err instanceof PublishedFeedError) {
+      console.warn("[marketing-trigger]", err.code);
+      return json({ error: err.message, code: err.code }, err.status);
+    }
+    if (err instanceof InputError) return inputFailure(err, json);
+    // Never log or echo raw exception text, request bodies, or credentials.
+    console.warn("[marketing-trigger]", "STAGE_" + stage.toUpperCase());
+    return json({ error: STAGE_ERRORS[stage], code: "STAGE_" + stage.toUpperCase() }, 500);
   }
 }
 

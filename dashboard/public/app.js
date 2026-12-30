@@ -1925,8 +1925,10 @@ function initMarketingTrigger() {
           post_date: postDate, mode, draft_id: draft, candidate_key: candidateKey,
         }),
       });
-      const data = await response.json();
+      // Middleware may return a non-JSON authentication or origin error.
+      const data = await response.json().catch(() => null);
       if (requestId !== marketingProgressPollId || currentDraftId !== draft) return;
+      if (!data) throw new Error(`마케팅 실행 응답을 확인하지 못했습니다 (HTTP ${response.status}).`);
       if (!response.ok || !data.ok) {
         throw new Error(data.error || "마케팅 실행 요청에 실패했습니다.");
       }

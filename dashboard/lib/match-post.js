@@ -1,4 +1,4 @@
-import { readBounded } from "./security.js";
+import { InputError, readBounded } from "./security.js";
 const BLOG = "https://seedsup.tistory.com";
 const DAY = 86400000;
 const MARKER = /<!--\s*seedsup:([a-f0-9]{32})\s*-->/gi;
@@ -92,13 +92,73 @@ export async function matchPost(post, xml) {
   return { candidates };
 }
 
+export class PublishedFeedError extends InputError {
+  constructor(code, message, status = 502) { super(message, status); this.code = code; }
+}
+
+// Only the existing Tistory RSS endpoint (including a canonical trailing slash)
+// may be followed; never forward to a different origin or arbitrary path.
+const RSS_PATHS = new Set(["/rss", "/rss/"]);
+const RSS_REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const RSS_LIMIT = 4 * 1024 * 1024;
+const MAX_REDIRECTS = 2;
+
+function rssRedirect(location, current) {
+  if (!location || location.length > 4096) return null;
+  try {
+    const url = new URL(location, current);
+    return url.origin === BLOG && !url.username && !url.password && !url.port &&
+      !url.search && !url.hash && RSS_PATHS.has(url.pathname) ? url.href : null;
+  } catch { return null; }
+}
+
+function rssConnectionError(signal) {
+  return signal.aborted
+    ? new PublishedFeedError("RSS_TIMEOUT", "티스토리 RSS 조회 시간이 초과되었습니다. 잠시 후 RSS 반영 여부를 확인하세요.", 504)
+    : new PublishedFeedError("RSS_CONNECTION", "티스토리 RSS에 연결하지 못했습니다. 티스토리 공개 발행 및 연결 상태를 확인하세요.");
+}
+
 export async function findPublishedPost(post) {
-  const feed = await fetch(BLOG + "/rss", {
-    // Tistory serves text/xml and returns 406 if the Accept list excludes it.
-    headers: { Accept: "application/rss+xml, application/xml, text/xml" },
-    signal: AbortSignal.timeout(10000),
-    redirect: "error",
-  });
-  if (!feed.ok) throw new Error("티스토리 RSS 조회 실패 (HTTP " + feed.status + ")");
-  return matchPost(post, new TextDecoder().decode(await readBounded(feed.body, 4 * 1024 * 1024)));
+  const signal = AbortSignal.timeout(10000); // one total deadline for the whole fetch chain
+  let current = BLOG + "/rss";
+  const seen = new Set([current]);
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    let feed;
+    try {
+      feed = await fetch(current, {
+        // Tistory serves text/xml and returns 406 if the Accept list excludes it.
+        headers: { Accept: "application/rss+xml, application/xml, text/xml" },
+        signal, redirect: "manual",
+      });
+    } catch { throw rssConnectionError(signal); }
+
+    if (feed.status >= 300 && feed.status < 400) {
+      if (feed.body) void feed.body.cancel().catch(() => {});
+      const next = RSS_REDIRECTS.has(feed.status) ? rssRedirect(feed.headers.get("location"), current) : null;
+      if (!next || seen.has(next) || hop === MAX_REDIRECTS)
+        throw new PublishedFeedError("RSS_REDIRECT_BLOCKED", "티스토리 RSS 주소 이동이 보안 정책에 의해 차단되었습니다. 관리자 확인이 필요합니다.");
+      seen.add(next);
+      current = next;
+      continue;
+    }
+    if (!feed.ok) {
+      if (feed.body) void feed.body.cancel().catch(() => {});
+      throw new PublishedFeedError("RSS_HTTP", `티스토리 RSS 조회 실패 (HTTP ${feed.status}). 공개 발행 및 RSS 상태를 확인하세요.`);
+    }
+    let bytes;
+    try {
+      const length = feed.headers.get("content-length");
+      if (length && Number(length) > RSS_LIMIT) {
+        if (feed.body) void feed.body.cancel().catch(() => {});
+        throw new InputError("RSS size limit", 413);
+      }
+      bytes = await readBounded(feed.body, RSS_LIMIT);
+    } catch (err) {
+      if (err instanceof InputError && err.status === 413)
+        throw new PublishedFeedError("RSS_TOO_LARGE", "티스토리 RSS 응답이 허용 크기(4MiB)를 초과했습니다. 관리자 확인이 필요합니다.");
+      throw rssConnectionError(signal);
+    }
+    return matchPost(post, new TextDecoder().decode(bytes));
+  }
+  throw new PublishedFeedError("RSS_REDIRECT_BLOCKED", "티스토리 RSS 주소 이동이 보안 정책에 의해 차단되었습니다.");
 }
