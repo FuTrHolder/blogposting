@@ -1101,17 +1101,26 @@ class InstagramPublisher(PlatformPublisher):
             if isinstance(carousel_urls, list)
             else []
         )
+        fallback_reason = content.get("instagram_carousel_mode")
+        if fallback_reason not in ("unavailable", "render_failed", "upload_incomplete"):
+            fallback_reason = "carousel_not_available"
         if len(valid_carousel) >= 2:
             result = self._publish_carousel(caption, valid_carousel)
             if result["status"] == "ok":
-                # Explicit result metadata: generated carousel URLs alone do not
-                # prove that the carousel (rather than its fallback) was published.
+                if content.get("instagram_carousel_mode") in ("source", "source_render_fallback"):
+                    return {**result, "media_type": "carousel",
+                            "message": f"원문 기반 캐러셀 게시 성공 ({len(valid_carousel)}장)"}
                 return {**result, "media_type": "carousel"}
-            logger.warning(f"Instagram 캐러셀 게시 실패, 단일 이미지로 전환: {result['message']}")
+            fallback_reason = "carousel_publish_failed"
+            logger.warning("[carousel] publishing failed; existing single image fallback")
 
         image_url = self._resolve_image_url(content)
         if image_url:
-            return self._publish_image(caption, image_url)
+            result = self._publish_image(caption, image_url)
+            if result.get("status") == "ok":
+                logger.warning("[carousel] single image published: %s", fallback_reason)
+                return {**result, "message": "단일 이미지 대체 게시 성공 (" + fallback_reason + ")"}
+            return result
 
         return {"status": "skip", "message": "Instagram은 이미지 없이 텍스트만 게시 불가"}
 
