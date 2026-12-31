@@ -13,7 +13,7 @@ import logging
 # 루트를 이미 추가해두므로(main_marketing.py 상단 참고) 정상 동작합니다.
 import fact_reference
 from gemini_client import call_gemini_json, models_from_env
-from video_generator.carousel_editorial import normalize_carousel
+from video_generator.carousel_editorial import prepare_carousel, source_carousel
 
 logger = logging.getLogger(__name__)
 
@@ -340,10 +340,31 @@ blog_title과 blog_url, mode 필드도 반드시 포함해주세요.
         result["threads_thread"] = cleaned_thread if len(cleaned_thread) >= 2 else []
 
         # Rich carousel fields must have literal evidence in the model's input.
-        result["instagram_carousel"] = normalize_carousel(
+        result["instagram_carousel"] = prepare_carousel(
             result.get("instagram_carousel"),
             "\n".join((title, summary, full_text[:2000])),
         )
+
+        # Local source-only fallback. Never trust an AI-provided fallback list
+        # or attempt extra model calls. Exclude excerpts needing name correction
+        # rather than modifying a verbatim source extract.
+        backup = source_carousel(
+            summary, full_text,
+            allow_excerpt=lambda text: fact_reference.scrub_outdated_officials(text)[0] == text,
+        )
+        if result["instagram_carousel"]:
+            result["instagram_carousel_mode"] = "ai"
+            result["instagram_carousel_fallback"] = backup
+        elif backup:
+            result["instagram_carousel"] = backup
+            result["instagram_carousel_mode"] = "source"
+            result["instagram_carousel_fallback"] = []
+        else:
+            result["instagram_carousel_mode"] = "unavailable"
+            result["instagram_carousel_fallback"] = []
+        logger.info("[carousel] selection=%s slides=%d backup=%d",
+                    result["instagram_carousel_mode"], len(result["instagram_carousel"]),
+                    len(result["instagram_carousel_fallback"]))
 
         # 최종 안전망: SNS용으로 새로 생성된 모든 텍스트 필드에서 이미 교체된
         # 인물의 이름이 남아있으면 현재 인물 이름으로 교정합니다.

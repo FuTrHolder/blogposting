@@ -61,6 +61,22 @@ class InstagramDashboardCoverTests(unittest.TestCase):
         result = self.ig.publish(self.content, self.paths)
         self.assertEqual(result["status"], "ok")
         self.assertNotIn("media_type", result)
+        self.assertIn("단일 이미지 대체 게시 성공", result["message"])
+        self.assertIn("carousel_publish_failed", result["message"])
+        self.ig._publish_image.assert_called_once()
+
+    def test_source_carousel_is_marked_as_carousel_not_single_image(self):
+        self.ig._publish_carousel.return_value = {"status": "ok", "message": "carousel"}
+        result = self.ig.publish({**self.content, "instagram_carousel_mode": "source"}, self.paths)
+        self.assertEqual(result["media_type"], "carousel")
+        self.assertIn("원문 기반 캐러셀", result["message"])
+        self.ig._publish_image.assert_not_called()
+
+    def test_missing_carousel_reports_explicit_reason_for_single_image(self):
+        result = self.ig.publish({"instagram_carousel_mode": "unavailable"}, self.paths)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("unavailable", result["message"])
+        self.ig._publish_carousel.assert_not_called()
         self.ig._publish_image.assert_called_once()
 
     def test_successful_carousel_uses_exact_first_slide(self):

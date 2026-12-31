@@ -516,6 +516,7 @@ def main():
                 logger.info(f"  → 인스타그램 캐러셀 공개 URL {len(carousel_urls)}장 확보")
             else:
                 content.pop("instagram_carousel_urls", None)
+                content["instagram_carousel_mode"] = "upload_incomplete"
                 logger.warning(
                     f"  → 인스타그램 캐러셀 URL {len(carousel_urls)}장만 확보돼 "
                     "단일 이미지 방식으로 폴백됩니다"
@@ -537,6 +538,8 @@ def main():
         )
 
     except Exception as e:
+        if media_paths.get("instagram_carousel") and not content.get("instagram_carousel_urls"):
+            content["instagram_carousel_mode"] = "upload_incomplete"
         logger.warning(f"  → 공개 URL 확보 중 예외 (계속): {e}")
         state.add_log("PUBLIC_URLS_FAILED", str(e), post_id=post_id, level="WARNING")
 
