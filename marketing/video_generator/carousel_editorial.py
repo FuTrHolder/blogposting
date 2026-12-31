@@ -7,7 +7,10 @@ from io import BytesIO
 from functools import lru_cache
 from pathlib import Path
 import re
+import logging
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+logger = logging.getLogger(__name__)
 
 W,H=1080,1350
 NAVY="#0B172A"; BLUE="#2166C1"; GREEN="#6BBF59"
@@ -163,6 +166,20 @@ def render_carousel_slide(bg, slide, index, total, source_date="", demo=False):
     cover=index==1
     final=index==total
     section="GLOBAL MARKET BRIEF" if cover else "WATCHLIST" if final else {2:"MARKET SNAPSHOT",3:"TOP STORY",4:"MARKET ANALYSIS",5:"MARKET IMPACT"}.get(index,"MARKET INSIGHT")
+    if slide.get("source_excerpt") is True:
+        # Text-first source excerpts preserve complete longer sentences
+        # within the same SEEDSUP frame, not the old legacy thumbnail.
+        section = "GLOBAL MARKET BRIEF" if cover else "SOURCE EXCERPT"
+        im = photo(bg, (W,H), .88)
+        d = ImageDraw.Draw(im)
+        _header(im,d,index,total,section,demo)
+        block(d,headline,60,230,960,130,76,58,True,WHITE,2)
+        im.paste(photo(bg,(960,240),.32),(60,375))
+        d = ImageDraw.Draw(im)
+        block(d,body,60,660,960,455,50,38,False,WHITE,8)
+        block(d,"원문에서 자세한 내용 확인",60,1150,960,50,36,32,True,GREEN,1)
+        _footer(d,source_date,demo)
+        return im
     if cover:
         im=blend_bottom(photo(bg,(W,H),.20),360,920)
         d=ImageDraw.Draw(im)
@@ -250,45 +267,160 @@ def _numbers_are_grounded(text, evidence):
     tokens=re.findall(r"[+\-−]?\d+(?:[,.]\d+)*(?:%|bp|bps)?",text)
     return all(_has_token(evidence,t) for t in tokens)
 
-def normalize_carousel(raw, source):
-    """Bound the AI payload; numeric fields require literal source evidence.
-    Missing evidence removes the rich field, not invents a replacement.
-    Headline/body with an ungrounded numeric token rejects the carousel.
-    """
-    if not isinstance(raw,list) or not 4<=len(raw)<=6:
+def _normalize_card(item, source, index, issues):
+    if not isinstance(item, dict):
+        issues.append("invalid_slide")
+        return None
+    headline = _clean(item.get("headline"), 64)
+    body = _clean(item.get("body"), 150)
+    if not headline or len(headline) > 32 or len(body) > 75:
+        issues.append("text_length")
+        return None
+    if not _numbers_are_grounded(headline + " " + body, source):
+        issues.append("ungrounded_number")
+        return None
+    card = {"slide": index, "headline": headline, "body": body, "metrics": [], "rows": []}
+    if isinstance(item.get("metrics"), list):
+        for m in item["metrics"][:4]:
+            if not isinstance(m, dict):
+                issues.append("invalid_metric")
+                continue
+            label = _clean(m.get("label"), 100)
+            val = _clean(m.get("value"), 100)
+            evidence = _clean(m.get("evidence"), 300)
+            if (label and val and len(label) <= 22 and len(val) <= 24 and
+                evidence and evidence in source and label in evidence and
+                _has_token(evidence, val) and re.search(r"\d", val)):
+                card["metrics"].append({"label": label, "value": val})
+            else:
+                issues.append("invalid_metric")
+    if isinstance(item.get("rows"), list):
+        for row in item["rows"][:3]:
+            if not isinstance(row, dict):
+                issues.append("invalid_row")
+                continue
+            label = _clean(row.get("label"), 100)
+            detail = _clean(row.get("detail"), 100)
+            evidence = _clean(row.get("evidence"), 300)
+            if (label and detail and len(label) <= 22 and len(detail) <= 46 and
+                evidence and evidence in source and
+                _numbers_are_grounded(label + " " + detail, evidence)):
+                card["rows"].append({"label": label, "detail": detail})
+            else:
+                issues.append("invalid_row")
+    card["compare"] = item.get("compare") is True and len(card["metrics"]) == 2
+    return card
+
+
+def normalize_carousel(raw, source, issues=None):
+    """Strict V1 contract: no ungrounded numbers or out-of-bounds text."""
+    issues = issues if issues is not None else []
+    if not isinstance(raw, list) or not 4 <= len(raw) <= 6:
+        issues.append("invalid_count")
         return []
-    source=re.sub(r"\s+"," ",source).strip()
-    result=[]
-    for i,item in enumerate(raw,1):
-        if not isinstance(item,dict): return []
-        headline=_clean(item.get("headline"),64)
-        body=_clean(item.get("body"),150)
-        if not headline or len(headline)>32 or len(body)>75:
+    source = re.sub(r"\s+", " ", source).strip()
+    result = []
+    for i, item in enumerate(raw, 1):
+        card = _normalize_card(item, source, i, issues)
+        if card is None:
             return []
-        if not _numbers_are_grounded(headline+" "+body,source): return []
-        card={"slide":i,"headline":headline,"body":body,"metrics":[],"rows":[]}
-        if isinstance(item.get("metrics"),list):
-            for m in item["metrics"][:4]:
-                if not isinstance(m,dict): continue
-                label=_clean(m.get("label"),100)
-                val=_clean(m.get("value"),100)
-                evidence=_clean(m.get("evidence"),300)
-                if (label and val and len(label)<=22 and len(val)<=24 and
-                    evidence and evidence in source and label in evidence and
-                    _has_token(evidence,val) and re.search(r"\d",val)):
-                    card["metrics"].append({"label":label,"value":val})
-        if isinstance(item.get("rows"),list):
-            for row in item["rows"][:3]:
-                if not isinstance(row,dict): continue
-                label=_clean(row.get("label"),100)
-                detail=_clean(row.get("detail"),100)
-                evidence=_clean(row.get("evidence"),300)
-                if (label and detail and len(label)<=22 and len(detail)<=46 and
-                    evidence and evidence in source and
-                    _numbers_are_grounded(label+" "+detail,evidence)):
-                    card["rows"].append({"label":label,"detail":detail})
-        # A chart must be explicitly requested for two source-backed metrics on
-        # the same basis; renderer further restricts it to nonnegative percentages.
-        card["compare"]=item.get("compare") is True and len(card["metrics"])==2
         result.append(card)
     return result
+
+
+def _complete_sentences(text):
+    """Only complete, punctuation-terminated statements; never cut a number or clause."""
+    if not isinstance(text, str):
+        return
+    for line in text.splitlines():
+        if re.search(r"https?://|www\.|[<>]|\[.*?\]\(|[\x00-\x08\x0b-\x1f]", line, re.I):
+            continue
+        for part in re.split(r"(?<=[.!?。！？])\s+", line):
+            part = re.sub(r"\s+", " ", part).strip()
+            if part and part[-1] in ".!?。！？":
+                yield part
+
+
+def prepare_carousel(raw, source):
+    """Conservative repair: bounded full sentence or neutral heading, no numeric deletion."""
+    issues = []
+    cards = normalize_carousel(raw, source, issues)
+    if cards:
+        if issues:
+            logger.warning("[carousel] validation: %s", ",".join(sorted(set(issues))))
+        return cards
+
+    if isinstance(raw, list) and 4 <= len(raw) <= 6:
+        repaired = []
+        source_flat = re.sub(r"\s+", " ", source).strip()
+        for i, item in enumerate(raw, 1):
+            if not isinstance(item, dict):
+                break
+            headline = item.get("headline")
+            body = item.get("body")
+            if not isinstance(headline, str) or not isinstance(body, str):
+                break
+            headline = re.sub(r"\s+", " ", headline).strip()
+            body = re.sub(r"\s+", " ", body).strip()
+            # Never salvage an AI statement with an ungrounded number by
+            # deleting the offending number or clipping a financial claim.
+            if not _numbers_are_grounded(headline + " " + body, source_flat):
+                issues.append("ungrounded_number")
+                break
+            if len(body) > 75:
+                body = next((part for part in _complete_sentences(body)
+                             if 12 <= len(part) <= 65 and part in source_flat), "")
+                if not body:
+                    break
+            if not headline or len(headline) > 32:
+                if not body:
+                    break
+                headline = ("오늘의 시장 브리핑" if i == 1 else "브리핑 핵심 내용")
+            candidate = {**item, "headline": headline, "body": body}
+            card = _normalize_card(candidate, source_flat, i, issues)
+            if card is None:
+                break
+            repaired.append(card)
+        if len(repaired) == len(raw):
+            logger.warning("[carousel] repaired: %s", ",".join(sorted(set(issues))))
+            return repaired
+    logger.warning("[carousel] AI payload unavailable: %s", ",".join(sorted(set(issues))))
+    return []
+
+
+_SOURCE_HEADLINES = (
+    "오늘의 시장 브리핑", "브리핑 핵심 내용", "원문 주요 내용",
+    "브리핑 이어보기", "추가 시장 소식", "원문에서 확인할 내용",
+)
+
+
+def source_carousel(summary, full_text, allow_excerpt=None):
+    """Deterministic local extractive fallback. Require 4 distinct complete excerpts.
+
+    Source facts are copied verbatim (whitespace normalized), never inferred.
+    No extra AI or image-provider calls, charts, fabricated metrics, or padding.
+    If source text is insufficient, preserve the existing single-image fallback.
+    """
+    candidates = []
+    seen = set()
+    for text in (summary, full_text):
+        if not isinstance(text, str):
+            continue
+        for part in _complete_sentences(text[:4000]):
+            if not 20 <= len(part) <= 140 or not re.search(r"[가-힣A-Za-z]", part):
+                continue
+            if part in seen or (allow_excerpt and not allow_excerpt(part)):
+                continue
+            seen.add(part)
+            candidates.append(part)
+            if len(candidates) == 6:
+                break
+        if len(candidates) == 6:
+            break
+    if len(candidates) < 4:
+        return []
+    return [
+        {"slide": i, "headline": _SOURCE_HEADLINES[i-1], "body": part,
+         "metrics": [], "rows": [], "compare": False, "source_excerpt": True}
+        for i, part in enumerate(candidates, 1)
+    ]
