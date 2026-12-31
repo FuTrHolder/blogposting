@@ -779,20 +779,15 @@ class SNSThumbnailGenerator:
         instagram_carousel(4~6개 슬라이드 배열)을 실제 이미지 파일들로
         렌더링합니다. bg_image가 주어지면(generate_all()이 이미 확보한
         instagram 그룹 배경) 추가 API 호출 없이 그대로 재사용하고, 없으면
-        새로 한 번만 확보합니다 — 슬라이드마다 새로 생성하지 않습니다.
+        로컬 네이비 배경을 사용합니다.
         """
-        if not slides:
+        if not isinstance(slides, list) or not 4 <= len(slides) <= 6:
+            logger.warning("[carousel] render skipped: invalid editorial slide count")
             return []
         if not timestamp:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M")
-
-        # Editorial mode uses the existing group background or locally rendered
-        # navy fallback; never adds an image-provider call.
-        if bg_image is None and len(slides) < 4:
-            flux_prompt = "stock market finance chart"
-            bg_image = self._generate_cf_bg(flux_prompt, mode, 1024, 1024, platform="instagram")
-            if not bg_image:
-                bg_image = self._generate_flux_bg(flux_prompt, mode, 1024, 1024, platform="instagram")
+        # Reuse supplied background or renderer's local navy fallback.
+        # Never invoke another image provider here.
 
         total = len(slides)
         paths: list[str] = []
@@ -801,16 +796,12 @@ class SNSThumbnailGenerator:
             try:
                 # Ignore model-controlled numbering: keep stable order & filenames.
                 num = i
-                if 4 <= total <= 6:
-                    img = render_carousel_slide(bg_image, slide, num, total, source_date)
-                else:
-                    img = _build_carousel_slide(bg_image, slide.get("headline", ""),
-                                                slide.get("body", ""), mode, num, total)
+                img = render_carousel_slide(bg_image, slide, num, total, source_date)
 
                 filename = f"carousel_instagram_{mode}_{timestamp}_{num:02d}.jpg"
                 path = os.path.join(self.output_dir, filename)
+                paths.append(path)  # include a possibly partial save in cleanup
                 img.save(path, "JPEG", quality=95, optimize=True)
-                paths.append(path)
                 logger.info(f"[instagram 캐러셀 {num}/{total}] 저장: {path}")
             except Exception as e:
                 logger.error(f"[instagram 캐러셀] 슬라이드 생성 실패: {e}", exc_info=True)
@@ -823,6 +814,27 @@ class SNSThumbnailGenerator:
                 return []
 
         return paths
+
+    def render_carousel_with_fallback(self, content, mode, timestamp, bg_image, source_date=""):
+        """One local retry with source extracts; never publish partial files."""
+        primary = content.get("instagram_carousel")
+        backup = content.get("instagram_carousel_fallback")
+        valid = lambda items: isinstance(items, list) and 4 <= len(items) <= 6
+        if valid(primary):
+            paths = self.generate_carousel(primary, mode, timestamp, bg_image, source_date)
+            if len(paths) == len(primary):
+                return paths
+            logger.warning("[carousel] primary render failed")
+        if valid(backup):
+            paths = self.generate_carousel(backup, mode, timestamp, bg_image, source_date)
+            if len(paths) == len(backup):
+                content["instagram_carousel_mode"] = "source_render_fallback"
+                logger.info("[carousel] source render fallback succeeded")
+                return paths
+            logger.warning("[carousel] source render fallback failed")
+        content["instagram_carousel_mode"] = "render_failed" if valid(primary) or valid(backup) else "unavailable"
+        logger.warning("[carousel] no complete editorial set: single image fallback")
+        return []
 
     # ── 전체 생성 진입점 ──────────────────────────────────────────────────────
     def generate_all(
@@ -901,27 +913,19 @@ class SNSThumbnailGenerator:
             except Exception as e:
                 logger.error(f"[{platform}] 썸네일 생성 실패: {e}", exc_info=True)
 
-        # ── 인스타그램 캐러셀 (v7 신규) ────────────────────────────────────
-        # content_adapter가 instagram_carousel(4~6개 슬라이드)을 만들어줬으면
-        # 위에서 이미 확보한 instagram 그룹 배경(group_bg["instagram"])을
-        # 그대로 재사용해 슬라이드 이미지들을 렌더링합니다 — 추가 API 호출
-        # 없이 무료로 처리됩니다. 실패해도 단일 이미지 발행 경로에는 영향
-        # 없습니다(InstagramPublisher가 자동으로 단일 이미지로 폴백).
-        carousel_slides = content.get("instagram_carousel") if content else None
-        if isinstance(carousel_slides, list) and len(carousel_slides) >= 2:
+        # Only the validated 4–6-slide editorial layout is eligible.
+        if content is not None:
             try:
-                carousel_paths = self.generate_carousel(
-                    slides=carousel_slides,
-                    mode=mode,
-                    timestamp=timestamp,
-                    bg_image=group_bg.get("instagram"),
-                    source_date=date_str if re.search(r"\d{2,4}[.\-/년]\d{1,2}[.\-/월]\d{1,2}", title) else "",
+                carousel_paths = self.render_carousel_with_fallback(
+                    content, mode, timestamp, group_bg.get("instagram"),
+                    date_str if re.search(r"\d{2,4}[.\-/년]\d{1,2}[.\-/월]\d{1,2}", title) else "",
                 )
                 if carousel_paths:
                     paths["instagram_carousel"] = carousel_paths
                     logger.info(f"[instagram 캐러셀] {len(carousel_paths)}장 생성 완료")
-            except Exception as e:
-                logger.error(f"[instagram 캐러셀] 전체 생성 실패: {e}", exc_info=True)
+            except Exception:
+                content["instagram_carousel_mode"] = "render_failed"
+                logger.exception("[carousel] unexpected render failure; existing single image fallback")
 
         return paths
 
