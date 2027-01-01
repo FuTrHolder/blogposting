@@ -7,7 +7,7 @@ import re
 from html import escape
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
-from macro_calendar import ALIASES, DISPLAY_NAMES, aware, KST, NY
+from macro_calendar import PROVISIONAL, ALIASES, DISPLAY_NAMES, aware, KST, NY
 
 INSTRUCTION = """
 [경제지표 일정 안전 규칙 — 다른 작성 지침보다 우선]
@@ -80,13 +80,15 @@ def schedule_claims(post):
 
 
 def append_verified_schedule(post, fact_lookup, mode):
-    """Insert checked releases and clearly marked outage exceptions before the disclaimer."""
+    """Insert checked releases and clearly marked provisional schedules before the disclaimer."""
     now = aware(fact_lookup.get("now_kst"))
     tonight_end = aware(fact_lookup.get("tonight_end"))
     rows = {}
     for event in fact_lookup.get("macro", []):
         key = event.get("family")
-        fallback = event.get("verification_status") == "dashboard_outage"
+        fallback = event.get("verification_status") in PROVISIONAL
+        if event.get("verification_status") == "dashboard_investing" and event.get("verification_source") != "kr.investing.com":
+            continue
         if key not in DISPLAY_NAMES or (event.get("verified") is not True and not fallback):
             continue
         for stamp in (event.get("datetimes_utc") or {}).values():

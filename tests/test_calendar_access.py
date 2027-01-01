@@ -113,7 +113,7 @@ class AccessPolicy(unittest.TestCase):
 
     def test_no_self_confirmation_conflicting_times_or_other_months(self):
         alt = ("cpi", self.dt+timedelta(minutes=1), "Forex Factory")
-        for rows in ([], [alt], [self.ff,alt]):
+        for rows in ([alt], [self.ff,alt]):
             self.assertFalse(verify_candidates([self.cpi],Secondary(rows,denied={self.scope}),self.now))
         for denied in ({("cpi",2027,1)}, {("ppi",2026,12)}, set()):
             self.assertFalse(verify_candidates([self.cpi],Secondary([self.ff],denied=denied),self.now))
@@ -133,9 +133,51 @@ class AccessPolicy(unittest.TestCase):
         stale = Secondary([("cpi",self.dt + timedelta(hours=1),"Forex Factory")],outages={self.scope})
         self.assertFalse(verify_candidates([dict(self.cpi,source="forexfactory")],stale,self.now))
 
-    def test_empty_invalid_or_partial_failure_never_counts_as_all_denied(self):
-        for other in ("", "broken", ValueError("HTTP 404"), requests.Timeout(), requests.exceptions.SSLError()):
+    def test_empty_or_invalid_response_never_counts_as_all_denied(self):
+        for other in ("", "broken", ValueError("HTTP 404"), requests.exceptions.SSLError()):
             data = self.collect(other)
             self.assertNotIn(self.scope,data.denied)
             self.assertNotIn(self.scope,data.outages)
             self.assertFalse(verify_candidates([self.cpi],data,self.now))
+
+    def test_investing_without_weekly_comparison_reaches_both_posts(self):
+        titles = {"cpi": "CPI", "ppi": "PPI", "employment": "비농업 고용", "eci": "ECI",
+                  "jolts": "미국 노동부 JOLTS (구인, 이직 보고서)", "jobless": "신규 실업수당청구건수",
+                  "continuing": "연속 실업수당청구건수", "oil": "원유재고", "gas": "천연가스 재고량",
+                  "ism_manufacturing": "ISM 제조업구매자지수", "ism_services": "ISM 비제조업구매자지수",
+                  "chicago": "시카고 PMI"}
+        data = Secondary(denied={(key, 2026, 12) for key in titles})
+        events = [dict(self.cpi, event=name) for name in titles.values()]
+        with (patch("fact_reference.requests.get") as get,
+              patch("fact_reference.fetch_secondary", return_value=data),
+              patch("fact_reference._get_earnings_reference", return_value=({}, "none"))):
+            get.return_value.json.return_value = dict(source="kr.investing.com",
+                fetched_at=self.now.isoformat(), events=events)
+            facts, lookup = build_fact_reference("", self.now)
+        self.assertEqual({e["family"] for e in lookup["macro"]}, set(titles))
+        self.assertTrue(all(not e["verified"] for e in lookup["macro"]))
+        self.assertNotIn("2026-12-28 22:30", facts)
+        for mode in ("morning", "evening"):
+            html = append_verified_schedule({"content":""}, lookup, mode)["content"]
+            for token in ("잠정 ·", "Investing.com", "공식 확인 전", "2026-12-28 22:30 KST"):
+                self.assertEqual(html.count(token), len(titles))
+
+    def test_ism_external_redirect_is_never_followed(self):
+        with patch("macro_calendar.requests.get", return_value=response(302, "https://example.org/")) as get:
+            data = fetch_secondary(self.now)
+        self.assertFalse(any("example.org" in call.args[0] for call in get.call_args_list))
+        ism = dict(self.cpi, name="ISM 비제조업구매자지수")
+        row, = verify_candidates([ism, self.cpi], data, self.now)
+        self.assertEqual(row["family"], "ism_services")
+        self.assertEqual(row["verification_status"], "dashboard_investing")
+
+    def test_mixed_timeout_and_denial_still_checks_for_conflicts(self):
+        data = self.collect(requests.Timeout())
+        self.assertNotIn(self.scope, data.denied)
+        self.assertIn(self.scope, data.restricted)
+        self.assertEqual(verify_candidates([self.cpi], data, self.now)[0]["verification_status"],
+                         "cross_checked_restricted")
+        data.clear()
+        self.assertFalse(verify_candidates([dict(self.cpi, source="forexfactory")], data, self.now))
+        self.assertFalse(verify_candidates([dict(self.cpi, actual="0")], data, self.now))
+        self.assertFalse(verify_candidates([self.cpi], data, self.now)[0]["verified"])

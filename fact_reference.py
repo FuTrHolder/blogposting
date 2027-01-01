@@ -8,8 +8,8 @@ fact_reference.py (v2)
 ① 미국 경제지표 / 이벤트
    1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=8)
           date_kst / time_kst / datetime_utc 제공 (KST 기준)
-   공식 일정을 확인하고, 해당 기관 조회 장애가 명시된 경우만 대시보드 잠정 일정 허용
-   공식 발표 일정 우선; 공식 경로 전체 403 또는 미지원 지표는 독립 공급원 일치 필수 (고정 일정 없음)
+   공식 일정을 확인하고, 공식 조회 장애·일부 접근 제한 시 대시보드 잠정 일정 허용
+   공식 발표 일정 우선; 인베스팅닷컴 단독 일정은 잠정 표시 (고정 일정 없음)
 ② 기업 실적 발표
    1순위: Earnings Dashboard (report_date = 미국 현지 날짜, report_time = bmo/amc/"")
    2순위: Alpha Vantage EARNINGS_CALENDAR
@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from macro_calendar import aware, fetch_secondary, verify_candidates
+from macro_calendar import PROVISIONAL, aware, fetch_secondary, verify_candidates
 from market_calendar import MarketCalendarUnavailable
 
 logger = logging.getLogger(__name__)
@@ -750,7 +750,7 @@ def build_fact_reference(
     secondary_events = fetch_secondary(now_kst, days=7)
     verified_events = verify_candidates(calendar_events, secondary_events, now_kst, days=7)
     macro_upcoming = _build_macro_from_calendar(verified_events, today=today, window_days=min(window_days, 7))
-    macro_source = "공식 일정 우선, 장애 시 대시보드 잠정 일정, 전체 접근 거부·미연결 지표는 독립 공급원 대조"
+    macro_source = "공식 일정 우선, 독립 공급원 대조 및 대시보드 잠정 일정 구분"
 
     # ── 기업 실적 ─────────────────────────────────────────────────────────
     try:
@@ -878,8 +878,8 @@ def build_fact_reference(
     else:
         lines.append("[향후 주요 경제지표/이벤트] 공식 또는 독립 교차 확인된 항목 없음. 일정 추정·언급 금지. 코드가 확인 상태를 삽입합니다.")
 
-    if any(row.get("verification_status") == "dashboard_outage" for row in macro_upcoming):
-        lines.append("공식기관 장애로 대체된 일정은 코드가 출처와 함께 잠정 표시합니다. AI가 서술하지 마세요.")
+    if any(row.get("verification_status") in PROVISIONAL for row in macro_upcoming):
+        lines.append("공식 미확인 단일 출처 일정은 코드가 출처와 함께 잠정 표시합니다. AI가 서술하지 마세요.")
     lines.append("")
 
     if earnings_lines:

@@ -45,7 +45,7 @@ ALIASES = {
     "retail": r"retail sales|소매\s*판매",
     "durable": r"durable goods|내구재\s*주문",
     "ism_manufacturing": r"ism manufacturing|ism\s*제조업",
-    "ism_services": r"ism (?:services|non.manufacturing)|ism\s*서비스업",
+    "ism_services": r"ism (?:services|non.manufacturing)|ism\s*(?:서비스업|비제조업)",
     "industrial": r"industrial production|capacity utilization|산업\s*생산|설비\s*가동률",
     "housing": r"building permits|housing starts|건축\s*허가|주택\s*착공",
     "existing_home": r"existing[- ]home sales|기존\s*주택\s*판매",
@@ -132,6 +132,10 @@ class RedirectRejected(ValueError):
     """Only fixed diagnostic labels, never the response URL or query string."""
 
 
+class ExternalRedirect(RedirectRejected):
+    """The destination was rejected without contacting it."""
+
+
 class AccessDenied(ValueError):
     """HTTP 403. Never qualifies for the single-provider outage exception."""
 
@@ -152,7 +156,7 @@ def _redirect(origin, current, location):
     if start.hostname == "www.ismworld.org":
         allowed.add("ismworld.org")
     if dest.hostname not in allowed:
-        raise RedirectRejected("external host")
+        raise ExternalRedirect("external host")
     if (start.scheme != "https" or origin == FF_URL or dest.scheme != "https"
             or dest.port not in (None, 443)
             or dest.username is not None or dest.password is not None
@@ -442,11 +446,12 @@ class Query:
 
 class Secondary(list):
     """Events plus evidence for the exact family and ET month queried."""
-    def __init__(self, events=(), outages=(), blocked=(), denied=()):
+    def __init__(self, events=(), outages=(), blocked=(), denied=(), restricted=()):
         super().__init__(events)
         self.outages = frozenset(outages)
         self.blocked = frozenset(blocked)
         self.denied = frozenset(denied)
+        self.restricted = frozenset(restricted)
 
 
 def read_source(query):
@@ -457,6 +462,9 @@ def read_source(query):
             if not article:
                 return "empty", []
             html = _get(article)
+    except ExternalRedirect as exc:
+        state = "external" if query.name in ("ISM", "ISM alternate") else "invalid"
+        reason = str(exc)
     except RedirectRejected as exc:
         state, reason = "invalid", str(exc)
     except AccessDenied:
@@ -569,15 +577,23 @@ def fetch_secondary(now_kst, days=7):
     outages = {scope for scope, states in evidence.items() if set(states) == {"outage"}}
     logger.info("공식기관 일시 장애 대체 허용 범위: %s", sorted(outages))
     denied = {scope for scope, states in evidence.items() if set(states) == {"denied"}}
-    logger.info("공식 경로 모두 403, 독립 교차검증 필요: %s", sorted(denied))
-    return Secondary(rows, outages, blocked, denied)
+    logger.info("공식 경로 모두 403: %s", sorted(denied))
+    restricted = {scope for scope, states in evidence.items()
+                  if set(states) <= {"external", "denied", "outage"}
+                  and set(states) & {"external", "denied"}}
+    return Secondary(rows, outages, blocked, denied, restricted)
 
 
 WEEKLY = {"jobless", "continuing", "oil", "gas"}
 
 
+INVESTING_FAMILIES = {key for key, issuer in OFFICIAL.items()
+                      if issuer in {"BLS", "DOL", "EIA", "ISM"}}
+PROVISIONAL = {"dashboard_outage", "dashboard_investing"}
+
+
 def verify_candidates(candidates, secondary, now_kst, days=7):
-    """Issuer schedule wins. Only genuine transport outages allow a single source."""
+    """Issuer schedule wins. Mark single-source dashboard schedules as provisional."""
     end = now_kst + timedelta(days=days)
     valid, official, vendors = defaultdict(dict), defaultdict(set), defaultdict(set)
     for event in candidates:
@@ -617,7 +633,7 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
             "importance": valid[key].get(dt, {}).get("importance", 3),
             "verification_source": issuer, "verification_status": status,
             "forecast": None, "previous": None, "actual": None,
-            "verified": status != "dashboard_outage", "source": source,
+            "verified": status not in PROVISIONAL, "source": source,
         })
 
     for key in sorted(set(valid) | set(official)):
@@ -650,11 +666,17 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
             scope = (key, local.year, local.month)
             if official[key]:
                 continue
-            if scope in getattr(secondary, "denied", ()):
+            denied = scope in getattr(secondary, "denied", ())
+            restricted = scope in getattr(secondary, "restricted", ())
+            if (key in INVESTING_FAMILIES and (denied or restricted)
+                    and primary == "kr.investing.com" and not vendors[key]):
+                add(key, dt, primary, f"대시보드(Investing.com) · {issuer} 접근 제한으로 공식 확인 전",
+                    "dashboard_investing")
+            elif denied or (restricted and key in INVESTING_FAMILIES):
                 if primary == "kr.investing.com" and vendors[key] == {dt}:
                     pair = "Investing.com + Forex Factory"
                     add(key, dt, pair, f"{pair} 교차 확인 · {issuer} 접근 제한으로 공식 미확인",
-                        "cross_checked_403")
+                        "cross_checked_403" if denied else "cross_checked_restricted")
                 else:
                     reason = ("동일 공급원" if primary == "forexfactory" else
                               "대조 일정 없음" if not vendors[key] else "발표 시각 불일치")
@@ -668,10 +690,12 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
             continue
         if primary == "kr.investing.com" and vendors[key] == {dt}:
             add(key, dt, "Forex Factory", f"{primary} + Forex Factory", "matched")
+        elif key == "chicago" and primary == "kr.investing.com" and not vendors[key]:
+            add(key, dt, primary, "대시보드(Investing.com) · 공식 확인 전", "dashboard_investing")
         else:
             logger.info("독립 검증 불가/불일치, 연결된 공식 일정 없음: %s", key)
 
     result.sort(key=lambda row: (row["datetime_utc"], row["family"]))
-    logger.info("경제지표 검증: 후보 %d / 채택 %d / 장애 대체 %d", len(candidates), len(result),
-                sum(row["verification_status"] == "dashboard_outage" for row in result))
+    logger.info("경제지표 검증: 후보 %d / 채택 %d / 잠정 %d", len(candidates), len(result),
+                sum(row["verification_status"] in PROVISIONAL for row in result))
     return result
