@@ -62,6 +62,7 @@ class ReleasePolicy(unittest.TestCase):
         self.assertIn("공식 확인 전", result)
         self.assertIn("잠정", result)
         self.assertIn("kr.investing.com", result)
+        self.assertIn("이후 일정은 아래에서", result)
         self.assertLess(result.index("이후 예정"), result.index("2026-12-28 22:30"))
 
     def test_do_not_substitute_other_month_other_issuer_or_bad_data(self):
@@ -83,6 +84,17 @@ class ReleasePolicy(unittest.TestCase):
         same = candidate("Chicago PMI", old, "forexfactory")
         self.assertFalse(verify_candidates([same],[("chicago",old,"Forex Factory")],self.now))
         self.assertFalse(verify_candidates([self.cpi], [("cpi",old,"BLS"),("cpi",self.release,"BLS")],self.now))
+
+    def test_dashboard_cannot_promote_an_unrelated_or_cancelled_series(self):
+        down = Secondary(outages={("oil", 2026, 12), ("cpi", 2026, 12)})
+        for title in ("API Weekly Crude Oil Inventories", "Cushing Crude Oil Inventories",
+                      "미국석유협회 원유재고", "CPI Nowcast", "CPI forecast"):
+            self.assertFalse(verify_candidates([candidate(title,self.release)], down, self.now),title)
+        cancelled = dict(self.cpi, name="소비자물가지수 발표 연기", original_event="CPI")
+        self.assertFalse(verify_candidates([cancelled], down, self.now))
+        oil = candidate("EIA Crude Oil Inventories", self.release)
+        self.assertEqual(verify_candidates([oil,oil], down, self.now)[0]["family"],"oil")
+        self.assertEqual(len(verify_candidates([oil,oil], down, self.now)),1)
 
     def test_ics_revision_cancel_and_dedup(self):
         def item(seq, day, cancelled=""):

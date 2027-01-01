@@ -80,7 +80,7 @@ def schedule_claims(post):
 
 
 def append_verified_schedule(post, fact_lookup, mode):
-    """Insert verified-only schedule before the existing disclaimer."""
+    """Insert checked releases and clearly marked outage exceptions before the disclaimer."""
     now = aware(fact_lookup.get("now_kst"))
     tonight_end = aware(fact_lookup.get("tonight_end"))
     rows = {}
@@ -100,10 +100,10 @@ def append_verified_schedule(post, fact_lookup, mode):
             if (dt, key) not in rows or not fallback:
                 rows[dt, key] = (source, fallback)
 
-    def section(title, items):
+    def section(title, items, empty_message="현재 확인할 수 있는 발표 일정이 없습니다."):
         lines = [f"<h2>{title}</h2>"]
         if not items:
-            lines.append("<p>이 시간대에 표시할 발표 일정이 확인되지 않아 구체적인 일정을 표시하지 않습니다.</p>")
+            lines.append(f"<p>{empty_message}</p>")
             return lines
         lines.append("<ul>")
         for dt, key in items:
@@ -120,8 +120,10 @@ def append_verified_schedule(post, fact_lookup, mode):
     if mode == "evening" and now and tonight_end:
         current = [row for row in upcoming if row[0] <= tonight_end]
         later = [row for row in upcoming if row[0] > tonight_end]
+        empty = ("오늘 밤 시간대에 확인된 발표 일정은 없습니다. 이후 일정은 아래에서 확인할 수 있습니다."
+                 if later else "오늘 밤 시간대에 확인된 발표 일정은 없습니다.")
         lines = section(f"오늘 밤 경제지표 일정 ({now.astimezone(KST):%m/%d %H:%M}~"
-                        f"{tonight_end.astimezone(KST):%m/%d %H:%M} KST)", current)
+                        f"{tonight_end.astimezone(KST):%m/%d %H:%M} KST)", current, empty)
         if later:
             lines += section("이후 예정된 경제지표 (작성 시점부터 7일 이내)", later)
     else:

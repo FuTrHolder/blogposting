@@ -98,6 +98,13 @@ def family(title):
     # Do not equate advance goods-only trade or a model estimate to official releases.
     if re.search(r"ADP.*(?:weekly|pulse|4.week|주간)|cancelled|canceled|postponed|tentative|미정|취소|연기|gdpnow|goods trade balance|상품\s*무역|state employment|4.week|4주|nonfarm productivity|비농업\s*생산성", name, re.I):
         return None
+    # Private petroleum estimates and regional subindices are not EIA totals.
+    if re.search(r"\bAPI\b|American Petroleum Institute|미국\s*석유\s*협회|Cushing|쿠싱", name, re.I | re.ASCII):
+        return None
+    # A regional Fed survey or a private inflation estimate must not become
+    # a national release merely because its name mentions CPI or GDP.
+    if re.search(r"nowcast|inflation expectations|truflation|CPI forecast|기대\s*인플레이션", name, re.I) and not re.search(r"Michigan|UoM|미시간대", name, re.I):
+        return None
     # Distinguish continuing claims from generic jobless claims.
     for specific in ("continuing", "adp", "fomc_minutes", "fed_speech", "fomc_conference"):
         if re.search(ALIASES[specific], name, re.I | re.ASCII):
@@ -461,9 +468,12 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
     end = now_kst + timedelta(days=days)
     valid, official, vendors = defaultdict(dict), defaultdict(set), defaultdict(set)
     for event in candidates:
+        if not isinstance(event, dict):
+            continue
         key = family(event.get("original_event") or event.get("name"))
         dt = aware(event.get("datetime_utc"))
-        if (not key or not dt or event.get("source") not in {"kr.investing.com", "forexfactory"}
+        if (not key or not dt or event.get("source") not in ("kr.investing.com", "forexfactory")
+                or re.search(r"cancel|postpon|tentative|TBD|미정|취소|연기", str(event.get("name", "")), re.I)
                 or event.get("currency") != "USD" or not now_kst <= dt <= end):
             continue
         local = dt.astimezone(KST)
