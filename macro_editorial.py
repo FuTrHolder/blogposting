@@ -23,7 +23,7 @@ INSTRUCTION = """
 _NAMES = re.compile(
     "|".join(f"(?:{pattern})" for pattern in ALIASES.values())
     + r"|경제\s*지표|거시\s*지표|물가\s*지표|공장\s*(?:주문|수주)|수입\s*물가|수출\s*물가|주택가격\s*지수|도매\s*재고|건설\s*지출|실업보험|구매관리자\s*지수|연방공개시장위원회|소비\s*지출|고용비용|내구재\s*수주|노동\s*시장\s*지표|고용\s*동향|연준\s*회의|\bfomc\b|\bpmi\b|비농업고용|금리\s*발표|인플레이션\s*지표|소비심리\s*지수|물가지수|잭슨홀|economic (?:data|indicator|release)",
-    re.I,
+    re.I | re.ASCII,
 )
 _FUTURE = re.compile(
     r"예정|예고|앞두|앞둔|앞서|임박|기다리|발표\s*(?:될|할|되는|한다|합니다|되며|된다|되면)|"

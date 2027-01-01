@@ -1,4 +1,5 @@
 import unittest
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, Mock
 
@@ -148,13 +149,38 @@ END:VCALENDAR"""
         self.assertNotIn("소비자물가지수", block)
 
     def test_generated_schedule_claims_guard(self):
-        for text in ["<p>오늘 밤 CPI가 발표됩니다.</p>", "<p>1월 8일 고용보고서</p>",
+        for text in ["<p>오늘 밤 CPI가 발표됩니다.</p>", "<p>PPI가 내일 공개됩니다.</p>",
+                     "<p>GDP는 다음 주 발표 예정입니다.</p>", "<p>오늘 밤 FOMC가 결정합니다.</p>",
+                     "<p>1월 8일 고용보고서</p>",
                      "<table><tr><td>경제지표 CPI</td><td>2027-01-08 22:30</td></tr></table>",
                      "<h2>경제지표 일정</h2><p>내일 22:30 발표</p>",
                      "<p>FOMC 금리 결정 예정.</p>", "<p>다음 주 소매판매 공개</p>"]:
             with self.subTest(text=text):
                 self.assertTrue(schedule_claims({"content": text}))
         self.assertFalse(schedule_claims({"title": "2027년 1월 7일 미국 증시: CPI 우려", "content": "<p>물가 압력은 시장 변동성을 높인다.</p>"}))
+
+    def test_generator_does_not_return_unverified_schedule_after_retries(self):
+        from content_generator import ContentGenerator
+        generator = ContentGenerator("fixture")
+        lookup = {"macro_guard": True, "macro": [], "earnings": {},
+                  "reference_date": "2027-01-08", "now_kst": self.now.isoformat()}
+        market = {"S&P 500": {"kind": "regular", "as_of": "2027-01-07",
+                              "price": "7500.00", "usable": True}}
+        bad = json.dumps({"title": "시장 리뷰", "content": "<p>오늘 밤 CPI가 발표됩니다.</p><p>" +
+                          "시장의 흐름을 살펴봅니다. " * 40 + "</p>"})
+        good = json.dumps({"title": "시장 리뷰", "content": "<p>" +
+                           "시장의 흐름을 살펴봅니다. " * 40 + "</p>"})
+        kwargs = dict(date="2027-01-08", market_data=market, news_list=[],
+                      us_market_date="2027-01-07", mode="morning", fact_lookup=lookup)
+        with patch.object(generator, "_call_gemini", return_value=bad) as call:
+            with self.assertRaisesRegex(RuntimeError, "유효한 블로그 본문"):
+                generator.generate_post(**kwargs)
+            self.assertEqual(call.call_count, 3)
+        with patch.object(generator, "_call_gemini", side_effect=[bad, good]) as call:
+            post = generator.generate_post(**kwargs)
+            self.assertEqual(call.call_count, 2)
+            self.assertNotIn("오늘 밤 CPI가 발표", post["content"])
+            self.assertIn("확인되지 않아", post["content"])
 
     def test_deterministic_section_only_verified_and_within_tonight(self):
         now = datetime(2027, 1, 8, 21, tzinfo=KST)

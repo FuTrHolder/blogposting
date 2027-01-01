@@ -90,10 +90,10 @@ def family(title):
         return None
     # Distinguish continuing claims from generic jobless claims.
     for specific in ("continuing", "adp", "fomc_minutes", "fed_speech", "fomc_conference"):
-        if re.search(ALIASES[specific], name, re.I):
+        if re.search(ALIASES[specific], name, re.I | re.ASCII):
             return specific
     for key, pattern in ALIASES.items():
-        if re.search(pattern, name, re.I):
+        if re.search(pattern, name, re.I | re.ASCII):
             return key
     return None
 
