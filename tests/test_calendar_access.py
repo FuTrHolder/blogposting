@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from fact_reference import build_fact_reference
+from fact_reference import build_fact_reference, fetch_macro_calendar
 from macro_calendar import (AccessDenied, BLS_ICS, DOL_ARCHIVE, FF_URL, ISM_CALENDAR,
                             KST, NY, Secondary, _get, fetch_secondary,
                             parse_bls_series, parse_ff, verify_candidates)
@@ -120,6 +120,18 @@ class AccessPolicy(unittest.TestCase):
         self.assertFalse(verify_candidates([dict(self.cpi,source="forexfactory")],self.collect(),self.now))
         self.assertFalse(verify_candidates([self.cpi],Secondary([alt],outages={self.scope}),self.now))
         self.assertFalse(parse_ff([dict(title="CPI",date=self.dt.isoformat(),actual="2.1%",country="USD",impact="High")]))
+
+    def test_inconsistent_source_and_cancelled_vendor_event_are_not_proof(self):
+        for status in ("tentative", "cancelled", "postponed"):
+            self.assertFalse(parse_ff([dict(title="CPI", date=self.dt.isoformat(), status=status,
+                                            country="USD", impact="High")]))
+        with patch("fact_reference.requests.get") as get:
+            for bad in (dict(source="forexfactory"),dict(status="cancelled")):
+                get.return_value.json.return_value = dict(source="kr.investing.com",
+                    fetched_at=self.now.isoformat(),events=[dict(self.cpi,event="CPI",**bad)])
+                self.assertFalse(fetch_macro_calendar(self.now))
+        stale = Secondary([("cpi",self.dt + timedelta(hours=1),"Forex Factory")],outages={self.scope})
+        self.assertFalse(verify_candidates([dict(self.cpi,source="forexfactory")],stale,self.now))
 
     def test_empty_invalid_or_partial_failure_never_counts_as_all_denied(self):
         for other in ("", "broken", ValueError("HTTP 404"), requests.Timeout(), requests.exceptions.SSLError()):

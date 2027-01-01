@@ -8,12 +8,19 @@ Actions가 실행될 때마다 대시보드와 발표기관을 조회한다. 한
 | --- | --- |
 | 발표기관과 대시보드 일치 | 두 출처를 표시하고 한 번만 기재 |
 | 발표기관과 대시보드 불일치 또는 대시보드 누락 | 발표기관이 명시한 일정 사용. 이전 예상치나 발표값을 옮기지 않음 |
-| 해당 지표·미국 동부 월의 모든 공식 경로에서 시간 초과, 연결 장애, HTTP 408·429·5xx 발생 | 대시보드에 유효한 시각이 하나일 때만 ‘잠정’과 ‘공식 확인 전’을 붙여 표시. AI 사실표에서는 제외 |
+| 공식 사이트 주소 이동(301·302·303·307·308) | HTTPS와 호스트를 매번 검증해 최대 3회 이동한다. 최종 응답에서 발표기관 일정이 파싱돼야 사용한다. |
+| 해당 지표·미국 동부 월의 모든 공식 경로가 HTTP 403 | 대시보드의 Investing.com 일정과 별도 조회한 Forex Factory의 발표 시각이 UTC 기준으로 정확히 일치해야 한다. ‘교차 확인’과 ‘공식 미확인’을 함께 표시한다. |
+| 일부 공식 경로가 HTTP 403이고 다른 경로는 시간 초과 등으로 실패 | 전부 접근 거부인지 전부 일시 장애인지 확정할 수 없어 생략한다. |
+| 해당 지표·미국 동부 월의 모든 공식 경로에서 시간 초과, 연결 장애, HTTP 408·429·5xx 발생 | 대시보드에 유효한 시각이 하나이며 다른 공급원의 시각과 충돌하지 않을 때만 ‘잠정’과 ‘공식 확인 전’을 붙여 표시. AI 사실표에서는 제외 |
 | 공식 응답이 비어 있거나 해석 불가, 취소·연기·시간 미정, 공식 자료 상충 | 장애 예외를 적용하지 않음. 신뢰할 수 있는 공식 시각이 없으면 생략 |
-| 리디렉션, 401·403·404, 인증서·프록시 오류 | 장애 예외를 적용하지 않음 |
+| 허용되지 않은 주소 이동, 401·404, 인증서·프록시 오류 | 장애 예외를 적용하지 않음 |
 | 공식 시각을 직접 연결하지 못한 시카고 PMI | Investing.com과 Forex Factory가 같은 시각을 제시할 때만 기재. Forex Factory 재조회는 한 출처로 계산 |
 
 대시보드의 허용 출처는 kr.investing.com과 forexfactory다. 조회 시각이 15분을 초과해 오래됐거나 2분을 초과해 미래인 응답, USD가 아닌 항목, UTC와 한국 시각이 다른 항목, 결과가 이미 입력된 항목은 잠정 일정에 사용할 수 없다. BLS의 iCal과 월간표는 같은 기관의 별도 경로다. 같은 UID의 최신 수정본을 우선하고 폐기된 기존 시각은 월간표에 남아 있어도 제외한다.
+
+공식기관이 접근을 거부하면 사용 가능한 다른 공식 경로를 먼저 확인한다. BLS의 월간표와 iCal이 모두 403이면 고용·CPI·PPI·ECI·JOLTS의 개별 발표표를 확인한다. DOL 실업수당은 별도의 공식 보관 페이지를, ISM은 대체 주소를 조회한다. 공식 시각이 확인되면 두 민간 공급원이 같은 다른 시각을 제시해도 공식 시각을 사용한다.
+
+Forex Factory 주간 피드가 아직 다음 주를 포함하지 않거나 대시보드도 Forex Factory를 사용했다면 독립된 두 출처의 일치를 확인할 수 없다. 이때 403을 근거로 대시보드 한 곳만 인용하지 않는다. 공식기관 장애로 인한 잠정 일정과 두 공급원이 대조된 일정은 각각 `dashboard_outage`와 `cross_checked_403`으로 기록한다.
 
 ## 직접 조회하는 발표기관
 
@@ -34,12 +41,14 @@ Actions가 실행될 때마다 대시보드와 발표기관을 조회한다. 한
 
 - https://www.bls.gov/schedule/
 - https://www.bls.gov/schedule/news_release/bls.ics
+- https://www.bls.gov/schedule/news_release/cpi.htm (지표별 일정표 예시)
 - https://www.bea.gov/news/schedule/ics/online-calendar-subscription.ics
 - https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
 - https://www.census.gov/economic-indicators/calendar-listview.html
 - https://www.ismworld.org/supply-management-news-and-reports/reports/rob-report-calendar
 - https://www.federalreserve.gov/newsevents/
 - https://oui.doleta.gov/unemploy/claims_arch.asp
+- https://oui.doleta.gov/unemploy/archive.asp
 - https://www.eia.gov/petroleum/supply/weekly/schedule.php
 - https://ir.eia.gov/ngs/schedule.html
 - https://www.nar.realtor/press-releases/nar-statistical-news-release-schedule
@@ -55,4 +64,4 @@ Actions가 실행될 때마다 대시보드와 발표기관을 조회한다. 한
 - https://www.cboe.com/about/hours/
 - https://ir.theice.com/press/news-details/ (연도 기반 공식 과거 공지 조회)
 
-공식 소스 고정 URL, 요청 제한시간, 응답 크기 제한 및 리디렉션 차단을 적용한다. 달력 공급자에 자격증명·원고·뉴스·사용자 데이터를 전송하지 않는다. 기존 비게시 CI에서 회귀 테스트와 공개 캘린더 진단을 실행한다(진단 결과는 로그에서 구분).
+공식 소스 고정 URL, 요청 제한시간, 응답 크기 제한을 적용한다. 경제지표 발표기관은 원래 호스트로만 이동하며 ISM은 www 없는 원 도메인도 허용한다. 임의 하위 도메인, 사용자 정보가 포함된 주소, 비표준 포트, 반복 이동과 비교 피드 주소 이동은 거부한다. 달력 공급자에 자격증명·원고·뉴스·사용자 데이터를 전송하지 않는다. 기존 비게시 CI에서 회귀 테스트와 공개 캘린더 진단을 실행한다(진단 결과는 로그에서 구분).

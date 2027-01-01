@@ -409,6 +409,9 @@ def fetch_macro_calendar(now_kst: datetime, timeout: int = DEFAULT_HTTP_TIMEOUT)
             currency = str(event.get("currency") or "").strip().upper()
             if currency != "USD":
                 continue
+            if (event.get("source", source) != source or
+                    re.search("cancel|postpon|tentative|TBD|delay|취소|연기|미정", str(event.get("status", "")), re.I)):
+                continue
             parsed_date = _parse_iso(str(event.get("date_kst") or "").strip())
             if parsed_date is None:
                 continue

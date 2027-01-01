@@ -128,6 +128,10 @@ class TemporaryOutage(Exception):
     """An unavailable upstream, never an empty schedule or a parser error."""
 
 
+class RedirectRejected(ValueError):
+    """Only fixed diagnostic labels, never the response URL or query string."""
+
+
 class AccessDenied(ValueError):
     """HTTP 403. Never qualifies for the single-provider outage exception."""
 
@@ -141,21 +145,23 @@ MAX_REDIRECTS = 3
 def _redirect(origin, current, location):
     if (not isinstance(location, str) or not location or len(location) > 2048
             or re.search(r"[\x00-\x20\x7f\\]", location)):
-        raise ValueError("missing or malformed calendar location")
+        raise RedirectRejected("missing or malformed calendar location")
     start = urlsplit(origin)
     dest = urlsplit(urljoin(current, location))
     allowed = {start.hostname}
     if start.hostname == "www.ismworld.org":
         allowed.add("ismworld.org")
+    if dest.hostname not in allowed:
+        raise RedirectRejected("external host")
     if (start.scheme != "https" or origin == FF_URL or dest.scheme != "https"
-            or dest.hostname not in allowed or dest.port not in (None, 443)
+            or dest.port not in (None, 443)
             or dest.username is not None or dest.password is not None
             or dest.netloc.lower() not in (dest.hostname, dest.hostname + ":443")):
-        raise ValueError("untrusted calendar redirect")
+        raise RedirectRejected("untrusted calendar redirect")
     # A sign-in or verification page is not an alternate release calendar.
     if re.search(r"(?:^|/)(?:login|signin|sign-in|auth|captcha|challenge|cdn-cgi)(?:[./]|$)",
                  unquote(dest.path), re.I):
-        raise ValueError("non-calendar redirect")
+        raise RedirectRejected("non-calendar redirect")
     return dest._replace(fragment="").geturl()
 
 
@@ -164,14 +170,14 @@ def _get(url):
     seen = set()
     for hop in range(MAX_REDIRECTS + 1):
         if url in seen:
-            raise ValueError("calendar redirect loop")
+            raise RedirectRejected("calendar redirect loop")
         seen.add(url)
         with requests.get(url, timeout=(5, 10), stream=True,
                           headers={"User-Agent": "Mozilla/5.0 (compatible; blogposting-calendar/3.0)",
                                    "Cache-Control": "no-cache"}, allow_redirects=False) as res:
             if res.status_code in REDIRECT_CODES:
                 if hop == MAX_REDIRECTS:
-                    raise ValueError("too many calendar redirects")
+                    raise RedirectRejected("too many calendar redirects")
                 logger.info("공식 일정 HTTP %d 이동 응답: %s, %d회", res.status_code,
                             urlsplit(origin).hostname, hop + 1)
                 url = _redirect(origin, url, res.headers.get("Location"))
@@ -419,6 +425,7 @@ def parse_ff(payload):
         dt = aware(row.get("date"))
         # Unknown/all-day/tentative activity cannot confirm a precise timestamp.
         if (key and dt and row.get("actual") in (None, "", "-", "—")
+                and not re.search("cancel|postpon|tentative|TBD|delay", str(row.get("status", "")), re.I)
                 and str(row.get("impact", "")).lower() in ("high", "medium", "low")):
             events.append(_event(key, dt, "Forex Factory"))
     return events
@@ -450,6 +457,8 @@ def read_source(query):
             if not article:
                 return "empty", []
             html = _get(article)
+    except RedirectRejected as exc:
+        state, reason = "invalid", str(exc)
     except AccessDenied:
         state, reason = "denied", "HTTP 403"
     except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as exc:
@@ -647,10 +656,12 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
                     add(key, dt, pair, f"{pair} 교차 확인 · {issuer} 접근 제한으로 공식 미확인",
                         "cross_checked_403")
                 else:
-                    logger.info("공식기관 접근 제한, 독립 공급원 미확인 또는 불일치: %s", key)
+                    reason = ("동일 공급원" if primary == "forexfactory" else
+                              "대조 일정 없음" if not vendors[key] else "발표 시각 불일치")
+                    logger.info("공식기관 접근 제한, %s 제외: %s", key, reason)
             elif scope in getattr(secondary, "outages", ()):
-                if primary == "kr.investing.com" and vendors[key] and vendors[key] != {dt}:
-                    logger.warning("공식기관 장애 중 독립 공급원 불일치, 제외: %s", key)
+                if vendors[key] and vendors[key] != {dt}:
+                    logger.warning("공식기관 장애 중 공급원 일정 불일치, 제외: %s", key)
                     continue
                 logger.warning("%s 공식기관 조회 장애로 대시보드 일정 사용: %s", issuer, key)
                 add(key, dt, primary, f"대시보드({primary}) · {issuer} 조회 장애로 공식 확인 전", "dashboard_outage")
