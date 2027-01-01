@@ -10,6 +10,11 @@ on:
       - "gemini_client.py"
       - "content_generator.py"
       - "news_fetcher.py"
+      - "main.py"
+      - "fact_reference.py"
+      - "macro_calendar.py"
+      - "macro_editorial.py"
+      - "market_calendar.py"
       - "marketing/**"
       - "tests/**"
 
@@ -34,6 +39,10 @@ jobs:
           ffmpeg -v error -f lavfi -i color=size=64x64:duration=1 -c:v libx264 -y "$RUNNER_TEMP/check.mp4"
           ffprobe -v error -show_streams "$RUNNER_TEMP/check.mp4"
       - run: python -m unittest discover -s tests -v
+      - name: Live public calendar diagnostic (no publishing)
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python tests/live_calendar_probe.py
       - run: python -m unittest discover -s tests -p 'test_carousel_editorial.py' -v
         working-directory: marketing
       - uses: actions/setup-node@v4

@@ -110,9 +110,9 @@ def append_verified_schedule(post, fact_lookup, mode):
                 f"— {escape(source)} 확인</li>\n"
             )
         section += "</ul>\n"
-        section += "<p>발표기관 또는 독립 공급원의 일정과 대시보드가 일치한 항목만 표시했습니다. 일정은 변경될 수 있습니다.</p>"
+        section += "<p>공식 발표기관의 확인된 일정을 우선 표시하고, 공식 출처 미지원 지표는 서로 독립된 일정 공급원이 일치할 때만 표시했습니다. 일정은 변경될 수 있습니다.</p>"
     else:
-        section += "<p>이중 검증 기준을 충족하는 발표 일정이 확인되지 않아 구체적인 일정을 표시하지 않습니다.</p>"
+        section += "<p>공식 또는 독립 교차 확인 기준을 충족하는 발표 일정이 확인되지 않아 구체적인 일정을 표시하지 않습니다.</p>"
     result = dict(post)
     content = str(result.get("content", ""))
     # Insert before the terminal disclaimer; never alter the summary paragraph.

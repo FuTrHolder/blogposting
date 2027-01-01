@@ -1,8 +1,8 @@
 """Live cross-validation of US macro release times, without guessed schedules.
 
 The dashboard supplies candidates, not authority. BLS/BEA/Fed-covered releases
-require confirmation by their issuer; other recognised indicators require a
-distinct live Forex Factory feed. An unconfirmed or conflicting date is omitted.
+use their issuer's live schedule, even when the dashboard is delayed or absent;
+other recognised indicators require a distinct matching live Forex Factory feed.
 """
 import logging
 import re
@@ -20,6 +20,8 @@ UTC = timezone.utc
 BLS_MONTH = "https://www.bls.gov/schedule/{year}/{month:02d}_sched_list.htm"
 BEA_ICS = "https://www.bea.gov/news/schedule/ics/online-calendar-subscription.ics"
 FED_CALENDAR = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+CENSUS_CALENDAR = "https://www.census.gov/economic-indicators/calendar-listview.html"
+ISM_CALENDAR = "https://www.ismworld.org/supply-management-news-and-reports/reports/rob-report-calendar"
 FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 # Order is intentional: specific releases before broad names.
@@ -80,6 +82,8 @@ OFFICIAL = {
     **dict.fromkeys(("pce", "gdp", "trade"), "BEA"),
     "fomc_decision": "Federal Reserve",
     "fomc_conference": "Federal Reserve",
+    **dict.fromkeys(("retail", "durable", "housing", "new_home"), "Census Bureau"),
+    **dict.fromkeys(("ism_manufacturing", "ism_services"), "ISM"),
 }
 
 
@@ -207,6 +211,68 @@ def parse_fed(html, years):
     return events
 
 
+def parse_census(html):
+    """Official timed national releases; distinguish advances from full/revised reports."""
+    result = []
+    patterns = {
+        "retail": r"^Advance Monthly Sales for Retail and Food Services",
+        "durable": r"^Advance Report on Durable Goods",
+        "housing": r"^New Residential Construction",
+        "new_home": r"^New Residential Sales",
+    }
+    for tr in BeautifulSoup(html, "html.parser").select("tr"):
+        cells = [cell.get_text(" ", strip=True) for cell in tr.find_all("td", recursive=False)]
+        if len(cells) < 3:
+            continue
+        key = next((key for key, pattern in patterns.items() if re.search(pattern, cells[0], re.I)), None)
+        if not key:
+            continue
+        try:
+            dt = datetime.strptime(f"{cells[1]} {cells[2]}", "%B %d, %Y %I:%M %p").replace(tzinfo=NY)
+        except ValueError:
+            continue
+        result.append(_event(key, dt, "Census Bureau"))
+    return result
+
+
+def parse_ism(html, years):
+    """Read the issuer's explicit annual publication table, not business-day rules."""
+    soup = BeautifulSoup(html, "html.parser")
+    result = []
+    # The issuer expressly publishes the 10:00 AM ET release convention.
+    if not re.search(r"10:00\s*a\.m\.", soup.get_text(" ", strip=True), re.I):
+        return result
+    months = {datetime(2000, m, 1).strftime("%B").lower(): m for m in range(1, 13)}
+    for table in soup.find_all("table"):
+        heading = table.find_previous(re.compile("^h[1-6]$"))
+        if not heading:
+            continue
+        match = re.search(r"(\d{4})\s+ISM PMI.*Reports Release Dates", heading.get_text(" ", strip=True), re.I)
+        if not match or int(match[1]) not in years:
+            continue
+        year = int(match[1])
+        for tr in table.find_all("tr"):
+            cells = [c.get_text(" ", strip=True) for c in tr.find_all("td", recursive=False)]
+            if len(cells) < 3 or cells[0].lower() not in months:
+                continue
+            for key, cell in zip(("ism_manufacturing", "ism_services"), cells[1:3]):
+                # Published columns use e.g. Tuesday, Jan. 5*. Skip the separate
+                # SC Planning Forecast instead of confusing it with PMI.
+                day_match = re.fullmatch(r"(?:[A-Za-z]+,\s*)?([A-Za-z]+)\.?\s+(\d{1,2})\s*\*?", cell)
+                if not day_match:
+                    continue
+                month_word = day_match[1].lower()[:3]
+                month = next((m for word, m in months.items() if word[:3] == month_word), None)
+                if month is None:
+                    continue
+                try:
+                    dt = datetime(year, month, int(day_match[2]), 10, tzinfo=NY)
+                except ValueError:
+                    continue
+                result.append(_event(key, dt, "ISM"))
+    return result
+
+
 def parse_ff(payload):
     if not isinstance(payload, list):
         return []
@@ -231,6 +297,8 @@ def fetch_secondary(now_kst, days=7):
             for y, m in sorted(months)]
     jobs += [("BEA", BEA_ICS, parse_bea),
              ("Federal Reserve", FED_CALENDAR, lambda s: parse_fed(s, {first.year, last.year})),
+             ("Census Bureau", CENSUS_CALENDAR, parse_census),
+             ("ISM", ISM_CALENDAR, lambda s: parse_ism(s, {first.year, last.year})),
              ("Forex Factory", FF_URL, lambda s: parse_ff(json.loads(s)))]
     def load(job):
         name, url, parser = job
@@ -246,38 +314,92 @@ def fetch_secondary(now_kst, days=7):
 
 
 def verify_candidates(candidates, secondary, now_kst, days=7):
-    """Match an exact instant, only against the required independent source."""
-    result = []
-    seen = set()
+    """Publish explicit issuer dates first; never carry over stale dashboard metadata.
+
+    For a covered release family, list the issuer's events in the requested
+    window, independently of dashboard dates. This also handles more than one
+    delayed release of the same kind without guessing which period a vendor meant.
+    For unsupported families, two independent agreeing vendor timestamps remain
+    mandatory. All dates/times are reconstructed from the selected UTC instant.
+    """
+    start = now_kst - timedelta(hours=1)
+    end = now_kst + timedelta(days=days)
+    primary_sources = {"kr.investing.com", "forexfactory"}
+    valid = {}
+    observed = {}
     for event in candidates:
         key = family(event.get("original_event") or event.get("name"))
         dt = aware(event.get("datetime_utc"))
         primary = event.get("source")
-        if not key or not dt or primary not in ("kr.investing.com", "forexfactory"):
+        if not key or not dt or primary not in primary_sources:
             continue
+        observed.setdefault(key, set()).add(dt)
         kst = dt.astimezone(KST)
         if (kst.date().isoformat() != event.get("date_kst")
                 or kst.strftime("%H:%M") != event.get("time_kst")
-                or not now_kst - timedelta(hours=1) <= kst <= now_kst + timedelta(days=days)):
-            logger.warning("경제지표 날짜/시각 또는 조회범위 불일치: %s", key)
+                or not start <= kst <= end):
+            logger.warning("경제지표 대시보드의 날짜/시각 또는 범위 불일치: %s", key)
             continue
-        required = OFFICIAL.get(key, "Forex Factory")
-        if required == "Forex Factory" and primary == "forexfactory":
+        valid[(key, dt)] = event
+
+    secondary_set = {(key, dt, source) for key, value, source in secondary
+                     if (dt := aware(value)) is not None and key in DISPLAY_NAMES}
+
+    result = []
+    seen = set()
+
+    def add(key, dt, required, source, status, event=None):
+        marker = (key, dt)
+        if marker in seen or not start <= dt <= end:
+            return
+        seen.add(marker)
+        kst = dt.astimezone(KST)
+        result.append({
+            "name": DISPLAY_NAMES[key], "family": key, "currency": "USD",
+            "date": kst.date().isoformat(), "date_kst": kst.date().isoformat(),
+            "time_kst": kst.strftime("%H:%M"), "datetime_utc": dt.isoformat(),
+            "weekday_kst": ("월", "화", "수", "목", "금", "토", "일")[kst.weekday()],
+            "importance": (event or {}).get("importance", 3),
+            "verification_source": required, "verification_status": status,
+            "forecast": None, "previous": None, "actual": None,
+            "verified": True, "source": source,
+        })
+
+    # Issuer schedules stand on their own; no nearest-date substitution, no
+    # inventing missing time, no copying an old vendor estimate.
+    for key, dt, source in sorted(secondary_set):
+        if OFFICIAL.get(key) != source or not start <= dt <= end:
+            continue
+        event = valid.get((key, dt))
+        if event:
+            status = "matched"
+            source_label = f"{event['source']} + {source}"
+        elif key in observed:
+            status = "official_override"
+            source_label = f"{source} (공식 일정 우선)"
+            logger.warning("경제지표 일정 충돌/대시보드 누락: %s → %s 공식 %s", key, source, dt.isoformat())
+        else:
+            status = "official_only"
+            source_label = f"{source} (공식 발표 일정)"
+        add(key, dt, source, source_label, status, event)
+
+    for (key, dt), event in valid.items():
+        if key in OFFICIAL:
+            if (key, dt, OFFICIAL[key]) not in secondary_set:
+                logger.info("대시보드 미확인 일정 제외/공식 일정으로 대체: %s", key)
+            continue
+        primary = event["source"]
+        if primary == "forexfactory":
             logger.warning("경제지표 동일 출처 중복 검증 차단: %s", key)
             continue
-        matches = {stamp for family_key, stamp, source in secondary
-                   if family_key == key and source == required}
-        # A disagreement is never reconciled by choosing the dashboard's date.
-        if dt not in matches:
-            logger.warning("경제지표 2차 확인 불가/불일치: %s (%s)", key, required)
-            continue
-        marker = (key, dt)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        result.append({**event, "name": DISPLAY_NAMES[key], "family": key, "verification_source": required,
-                       "forecast": None, "previous": None, "actual": None,
-                       "verified": True, "source": f"{primary} + {required}"})
-    logger.info("경제지표 이중 검증: 후보 %d건 / 확인 %d건 / 제외 %d건",
-                len(candidates), len(result), len(candidates) - len(result))
+        if (key, dt, "Forex Factory") in secondary_set:
+            add(key, dt, "Forex Factory", f"{primary} + Forex Factory", "matched", event)
+        else:
+            logger.warning("공식 출처 미지원 지표의 독립 공급원 불일치: %s", key)
+
+    result.sort(key=lambda row: (row["datetime_utc"], row["family"]))
+    logger.info("경제지표 검증: 대시보드 후보 %d건 / 채택 %d건 / 공식 우선 %d건 / 공식 단독 %d건",
+                len(candidates), len(result),
+                sum(row["verification_status"] == "official_override" for row in result),
+                sum(row["verification_status"] == "official_only" for row in result))
     return result

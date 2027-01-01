@@ -8,8 +8,8 @@ fact_reference.py (v2)
 ① 미국 경제지표 / 이벤트
    1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=7)
           date_kst / time_kst / datetime_utc 제공 (KST 기준)
-   필수 2차 검증: BLS / BEA / Federal Reserve / 독립 Forex Factory
-   불일치·조회 실패·동일 출처 중복은 일정 본문에서 제외 (고정 일정 없음)
+   필수 2차 검증: BLS / BEA / Federal Reserve / Census Bureau / ISM / 독립 Forex Factory
+   공식 발표 일정 우선; 공식 출처 미지원 지표는 독립 공급원 일치 필수 (고정 일정 없음)
 ② 기업 실적 발표
    1순위: Earnings Dashboard (report_date = 미국 현지 날짜, report_time = bmo/amc/"")
    2순위: Alpha Vantage EARNINGS_CALENDAR
@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from macro_calendar import aware, fetch_secondary, verify_candidates
+from market_calendar import MarketCalendarUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -328,40 +329,35 @@ def timezone_reference_text(now_kst: datetime) -> str:
         f"- 작성 시각 {now_kst.strftime('%Y-%m-%d %H:%M')} KST = 뉴욕 {ny_now.strftime('%Y-%m-%d %H:%M')} {abbr}",
         f"- 뉴욕 기준 오늘 날짜: {day.isoformat()} (한국 날짜와 다를 수 있음)",
         f"- 미국 프리마켓 04:00~09:30 ET = KST {clock(4, 0)}~{clock(9, 30)}",
-        f"- 미국 정규장 09:30~16:00 ET = KST {clock(9, 30)}~{clock(16, 0)}",
+        f"- 미국 통상 정규장(휴장·조기폐장 제외) 09:30~16:00 ET = KST {clock(9, 30)}~{clock(16, 0)}",
         f"- 미국 애프터마켓 16:00~20:00 ET = KST {clock(16, 0)}~{clock(20, 0)}",
         f"- '오늘 밤'이라고 쓸 수 있는 일정: KST {now_kst.strftime('%m/%d %H:%M')} ~ "
         f"{end_kst.strftime('%m/%d %H:%M')} 사이에 발생하는 것 (익일 새벽 지표 포함)",
         "- 기업 실적 report_date는 '미국 현지 날짜'입니다. 장 마감 후(amc) 발표는 한국 날짜로 "
-        "다음 날 새벽입니다.",
+        "다음 날 새벽일 수 있습니다. 실제 거래소 마감 시각을 우선합니다.",
         "────────────────────────────────────────",
     ]
     return "\n".join(lines)
 
 
-def _earnings_timing(report_day: date, report_time: str) -> dict:
-    """
-    실적 발표의 KST 환산 정보를 계산합니다 (추정이 아니라 시장 개장/마감 시각 기준).
-      amc → 정규장 마감 16:00 ET 이후 / bmo → 정규장 개장 09:30 ET 이전 / 미정 → 환산 없음
-    accepted_dates: 원고에 '정상'으로 인정할 날짜(미국 현지 날짜 + KST 환산 날짜).
-    """
+def _earnings_timing(report_day: date, report_time: str, market_calendar=None) -> dict:
+    """Use verified session hours, not assumed normal hours on holidays."""
     us = report_day.isoformat()
     rt = (report_time or "").strip().lower()
-
-    if rt == "amc":
-        dt = datetime(report_day.year, report_day.month, report_day.day, 16, 0, tzinfo=NY_TZ).astimezone(KST)
-        label = (f"한국시간 {dt.month}월 {dt.day}일 {dt.strftime('%H:%M')} 이후 "
-                 f"(미국 정규장 마감 16:00 ET 기준)")
-        return {"event_kst": dt.isoformat(), "kst_label": label,
-                "accepted_dates": sorted({us, dt.date().isoformat()})}
-
-    if rt == "bmo":
-        dt = datetime(report_day.year, report_day.month, report_day.day, 9, 30, tzinfo=NY_TZ).astimezone(KST)
-        label = (f"한국시간 {dt.month}월 {dt.day}일 {dt.strftime('%H:%M')} 이전 "
-                 f"(미국 정규장 개장 09:30 ET 이전)")
-        return {"event_kst": dt.isoformat(), "kst_label": label,
-                "accepted_dates": sorted({us, dt.date().isoformat()})}
-
+    if rt in {"amc", "bmo"}:
+        try:
+            session = market_calendar.session(report_day) if market_calendar else None
+        except MarketCalendarUnavailable:
+            session = None
+        if session and session.close:
+            boundary = session.close if rt == "amc" else session.open
+            dt = boundary.astimezone(KST)
+            direction = "이후" if rt == "amc" else "이전"
+            kind = "마감" if rt == "amc" else "개장"
+            return {"event_kst": dt.isoformat(),
+                    "kst_label": f"한국시간 {dt.month}월 {dt.day}일 {dt:%H:%M} {direction} (미국 정규장 {kind} {boundary:%H:%M} ET 기준)",
+                    "accepted_dates": sorted({us, dt.date().isoformat()})}
+        return {"event_kst": None, "kst_label": "", "accepted_dates": [us]}
     return {"event_kst": None, "kst_label": "",
             "accepted_dates": sorted({us, (report_day + timedelta(days=1)).isoformat()})}
 
@@ -501,6 +497,7 @@ def _build_macro_from_calendar(events: list[dict], today: date, window_days: int
             "verified": event.get("verified") is True,
             "family": event.get("family"),
             "verification_source": event.get("verification_source"),
+            "verification_status": event.get("verification_status"),
         })
     return result
 
@@ -726,6 +723,7 @@ def build_fact_reference(
     alpha_vantage_key: str,
     now_kst: datetime,
     window_days: int = 45,
+    market_calendar=None,
 ) -> tuple[str, dict]:
     """
     프롬프트에 주입할 Fact Reference와 fact_checker.py용 lookup을 반환합니다.
@@ -745,10 +743,10 @@ def build_fact_reference(
 
     # ── 경제지표 ─────────────────────────────────────────────────────────
     calendar_events = fetch_macro_calendar(now_kst)
-    secondary_events = fetch_secondary(now_kst, days=7) if calendar_events else []
+    secondary_events = fetch_secondary(now_kst, days=7)
     verified_events = verify_candidates(calendar_events, secondary_events, now_kst, days=7)
     macro_upcoming = _build_macro_from_calendar(verified_events, today=today, window_days=min(window_days, 7))
-    macro_source = "대시보드 + 독립 발표 일정 이중 검증"
+    macro_source = "공식 발표기관 일정 우선 + 대시보드/독립 공급원 대조"
 
     # ── 기업 실적 ─────────────────────────────────────────────────────────
     earnings_raw, earnings_source = _get_earnings_reference(alpha_vantage_key, today)
@@ -768,7 +766,10 @@ def build_fact_reference(
         delta_ny = (parsed - ny_today).days      # report_date는 미국 현지 날짜 → 뉴욕 날짜 기준
         report_time = str(info.get("report_time") or "").strip().lower()
         report_time_label = info.get("report_time_label") or _format_report_time(report_time)
-        timing = _earnings_timing(parsed, report_time)
+        timing = _earnings_timing(parsed, report_time, market_calendar)
+        if report_time in {"bmo", "amc"} and not timing["event_kst"]:
+            report_time = ""
+            report_time_label = "거래소 개장·마감 미확인 또는 휴장 / 정확한 발표 시각 미확인"
 
         earnings_lookup[symbol] = {
             "date": parsed.isoformat(),
@@ -791,7 +792,7 @@ def build_fact_reference(
 
         if -3 <= delta_ny <= 120:
             line = f"  - {aliases[0]}({symbol}): {parsed.isoformat()}(미국 현지일, D{delta_ny:+d})"
-            if report_time:
+            if report_time_label:
                 line += f" / {report_time_label}"
             if info.get("fiscal_quarter"):
                 line += f" / {info['fiscal_quarter']}"
@@ -817,7 +818,7 @@ def build_fact_reference(
     ]
 
     if macro_upcoming:
-        lines.append("[이중 검증된 미국 경제지표 — KST 및 ET, 분석 참고 전용]")
+        lines.append("[공식 또는 교차 확인된 미국 경제지표 — KST 및 ET, 분석 참고 전용]")
 
         for indicator in macro_upcoming:
             for d in indicator.get("dates", []):
@@ -861,12 +862,12 @@ def build_fact_reference(
 
         lines += [
             "  ※ D+0과 [오늘 밤 창 내] 표시는 내부 검증용입니다. AI는 발표시점을 직접 서술하지 않습니다.",
-            "  ※ 날짜 및 시각은 대시보드와 독립 출처가 모두 일치한 값입니다.",
+            "  ※ 날짜 및 시각은 공식 발표기관의 최신 일정 우선이며, 공식 출처 미지원 항목은 독립 공급원 일치 값만 사용합니다.",
             "  ※ datetime_utc를 이용해 한국시간을 다시 계산하지 마세요.",
             "  ※ 경제지표 발표 일정은 발행 직전 코드가 별도 표로 삽입합니다. 제목/본문에 직접 날짜·시간·상대적 발표시점 또는 발표 예정 문장을 쓰지 마세요. 뉴스의 추정 일정을 인용하지 마세요.",
         ]
     else:
-        lines.append("[향후 주요 경제지표/이벤트] 이중 확인된 항목 없음. 일정 추정·언급 금지. 코드가 확인 상태를 삽입합니다.")
+        lines.append("[향후 주요 경제지표/이벤트] 공식 또는 독립 교차 확인된 항목 없음. 일정 추정·언급 금지. 코드가 확인 상태를 삽입합니다.")
 
     lines.append("")
 
@@ -893,7 +894,7 @@ def build_fact_reference(
         f"  - 경제지표: {macro_source}",
         f"  - 기업 실적: {earnings_source}",
         f"  - 기준일: {today.isoformat()} KST (뉴욕 {ny_today.isoformat()})",
-        "  - 경제지표 2차 확인 실패 또는 불일치 시 해당 일정 생략 (고정 일정/추정 없음)",
+        "  - 공식 발표 일정 채택; 공식 출처 미지원·교차 확인 실패 항목 생략 (고정 일정/추정 없음)",
         "────────────────────────────────────────",
     ]
 

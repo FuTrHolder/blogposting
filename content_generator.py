@@ -21,6 +21,7 @@ import re
 
 from gemini_client import call_gemini_text, models_from_env
 from macro_editorial import INSTRUCTION as MACRO_INSTRUCTION, schedule_claims, append_verified_schedule
+from market_calendar import market_schedule_text, closed_session_claim
 
 logger = logging.getLogger(__name__)
 
@@ -446,7 +447,7 @@ def _build_morning_prompt(
         f"{market_text}"
         f"{news_text}\n"
         f"{fact_block_text}\n"
-        "위 데이터를 바탕으로 전일 미국 증시 마감 리뷰 "
+        "위 데이터를 바탕으로 최근 확인된 미국 정규장 마감 리뷰 "
         "블로그 포스팅을 작성하세요.\n"
         "반드시 지정된 JSON 형식으로만 응답하세요."
     )
@@ -526,6 +527,7 @@ class ContentGenerator:
         ny_reference_str: str | None = None,
         fact_reference_block: str = "",
         fact_lookup: dict | None = None,
+        market_schedule: dict | None = None,
     ) -> dict:
 
         _korean_date = korean_date or date
@@ -535,6 +537,8 @@ class ContentGenerator:
 
         market_text, notice = _market_context(market_data, mode, _us_market_date)
         market_text += _format_fear_greed(market_data)
+        if market_schedule:
+            market_text += "\n[거래소 공식 거래 일정]\n" + market_schedule_text(market_schedule)
 
         if mode == "evening":
             system = SYSTEM_EVENING
@@ -563,6 +567,14 @@ class ContentGenerator:
         if macro_guard:
             system += "\n" + MACRO_INSTRUCTION
 
+        if market_schedule:
+            system += ("\n거래소 일정은 코드가 별도로 본문에 삽입한다. 위 거래소 공식 일정이 다른 모든 지시보다 우선한다. "
+                       "최근 마감된 거래일을 정확한 미국 현지 날짜로 지칭하고, 전일이라고 추정하지 말라. "
+                       "개장/마감 날짜나 시각을 추정하거나 반복 서술하지 말라. 조기 폐장 시 정상 마감이라고 쓰지 말라.")
+            if market_schedule["status"] == "closed":
+                system += ("\n미국 현지 기준일 정규장은 휴장이다. 오늘 밤 정상 개장이나 정규장 움직임, "
+                           "오늘 밤 정규장 시나리오를 쓰지 말고, 최근 거래일과 다음 거래일의 일반적인 관전 포인트만 분석하라. "
+                           "확인된 선물 데이터와 경제지표 발표는 별개로 취급하라.")
         logger.info(f"Gemini API 호출 중 (모드: {mode})...")
 
         max_json_retries = 2
@@ -620,6 +632,13 @@ class ContentGenerator:
                 for _fix in _title_official_fixes + _content_official_fixes:
                     logger.warning(fact_reference.format_official_fix_log(_fix))
 
+                if market_schedule:
+                    if market_schedule["status"] == "closed" and closed_session_claim(post):
+                        prompt += "\n휴장일에 당일 정규장 개장·거래를 단정하지 말라."
+                        raise ValueError("휴장일에 미국 정규장 개장 주장 검출")
+                    paragraph = f"<p><strong>미국 증시 거래 일정</strong> {escape(market_schedule_text(market_schedule))}</p>"
+                    first, closing, rest = post["content"].partition("</p>")
+                    post["content"] = first + closing + paragraph + rest if closing else paragraph + first
                 if notice:
                     paragraph = f"<p><strong>시세 기준일 안내</strong> {escape(notice)}</p>"
                     first, closing, rest = post["content"].partition("</p>")

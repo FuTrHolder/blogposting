@@ -42,6 +42,7 @@ from news_fetcher import NewsFetcher
 from content_generator import ContentGenerator
 from image_generator import ImageGenerator
 from fact_reference import build_fact_reference
+from market_calendar import load_market_calendar, market_schedule_text
 from marketing.tistory_crawler.crawler import TistoryCrawler
 from marketing.related_posts import (
     select_related_posts,
@@ -155,21 +156,6 @@ def _report_failure(summary: str, exc: BaseException | None = None) -> None:
         logger.warning(f"실패 기록 예외 (무시): {e}")
 
 
-# 미국 증시 정규 휴장일
-US_MARKET_HOLIDAYS_2026 = {
-    (1, 1),
-    (1, 19),
-    (2, 16),
-    (4, 3),
-    (5, 25),
-    (6, 19),
-    (7, 3),
-    (9, 7),
-    (11, 26),
-    (12, 25),
-}
-
-
 def detect_mode() -> str:
     """
     환경변수 POST_MODE 우선 사용.
@@ -209,41 +195,9 @@ def detect_mode() -> str:
     return mode
 
 
-def is_us_market_holiday(
-    date: datetime,
-) -> bool:
-    if date.weekday() >= 5:
-        return True
-
-    if (
-        date.month,
-        date.day,
-    ) in US_MARKET_HOLIDAYS_2026:
-        return True
-
-    return False
-
-
-def get_last_us_trading_day(
-    from_date: datetime,
-) -> datetime:
-
-    candidate = from_date
-
-    for _ in range(10):
-
-        if not is_us_market_holiday(
-            candidate
-        ):
-            return candidate
-
-        candidate -= timedelta(days=1)
-
-    return from_date
-
-
 def compute_reference_times(
     now_kst: datetime,
+    calendar=None,
 ) -> dict:
     """
     한국 시간 기준으로 뉴욕 현지 시각과
@@ -266,32 +220,11 @@ def compute_reference_times(
         "%Y-%m-%d %H:%M %Z"
     )
 
-    market_close = us_now.replace(
-        hour=16,
-        minute=0,
-        second=0,
-        microsecond=0,
-    )
-
-    if us_now >= market_close:
-        candidate = us_now
-    else:
-        candidate = (
-            us_now
-            - timedelta(days=1)
-        )
-
-    last_trading_day = (
-        get_last_us_trading_day(
-            candidate
-        )
-    )
-
-    us_market_date = (
-        last_trading_day.strftime(
-            "%Y년 %m월 %d일"
-        )
-    )
+    calendar = calendar or load_market_calendar()
+    market_schedule = calendar.reference(now_kst)
+    last_trading_day = datetime.fromisoformat(market_schedule["last_session_date"])
+    us_market_date = last_trading_day.strftime("%Y년 %m월 %d일")
+    logger.info("공식 미국 거래소 일정: %s", market_schedule_text(market_schedule))
 
     logger.info(
         f"한국 시간 포스팅 시각: "
@@ -313,6 +246,7 @@ def compute_reference_times(
         "korean_datetime_str": korean_datetime_str,
         "ny_reference_str": ny_reference_str,
         "us_market_date": us_market_date,
+        "market_schedule": market_schedule,
     }
 
 
@@ -467,9 +401,14 @@ def main():
 
     now_kst = datetime.now(KST)
 
-    ref = compute_reference_times(
-        now_kst
-    )
+    # Record calendar failures on the dashboard before attempting any market or
+    # Gemini work. A single fresh exchange snapshot feeds both stages.
+    _CTX["post_date"] = now_kst.strftime("%Y-%m-%d")
+    _CTX["mode"] = mode
+    _progress(0, "원고 작성 워크플로우 시작")
+    _stage("미국 거래소 휴장일 및 거래일 확인")
+    calendar = load_market_calendar()
+    ref = compute_reference_times(now_kst, calendar)
 
     korean_date = ref[
         "korean_date"
@@ -506,11 +445,6 @@ def main():
         f"[{mode.upper()} / {post_label}] ====="
     )
 
-    # 대시보드에 탭 생성 + 진행률 0단계 기록
-    _CTX["post_date"] = now_kst.strftime("%Y-%m-%d")
-    _CTX["mode"] = mode
-    _progress(0, "원고 작성 워크플로우 시작")
-
     # ─────────────────────────────────────────
     # 1. 뉴스 및 시장 데이터 수집
     # ─────────────────────────────────────────
@@ -524,11 +458,12 @@ def main():
     fetcher = NewsFetcher(
         alpha_vantage_key=os.environ[
             "ALPHA_VANTAGE_API_KEY"
-        ]
+        ],
+        market_calendar=calendar,
     )
 
     market_data = (
-        fetcher.get_market_summary()
+        fetcher.get_market_summary(mode, reference_time=now_kst)
     )
 
     # 지수 수치가 하나도 없으면 원고를 만들지 않습니다.
@@ -590,6 +525,7 @@ def main():
                 "",
             ),
             now_kst=now_kst,
+            market_calendar=calendar,
         )
 
         n_earnings = len(
@@ -660,6 +596,7 @@ def main():
         ],
         fact_reference_block=fact_reference_block,
         fact_lookup=fact_lookup,
+        market_schedule=ref["market_schedule"],
     )
 
     logger.info(

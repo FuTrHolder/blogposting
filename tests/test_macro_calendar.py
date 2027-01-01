@@ -5,7 +5,7 @@ from unittest.mock import patch, Mock
 
 from macro_calendar import (
     NY, KST, aware, family, parse_bls, parse_bea, parse_fed,
-    parse_ff, verify_candidates,
+    parse_ff, parse_census, parse_ism, verify_candidates,
 )
 from macro_editorial import schedule_claims, append_verified_schedule
 from fact_reference import fetch_macro_calendar, build_fact_reference
@@ -87,15 +87,43 @@ END:VCALENDAR"""
         self.assertEqual(actual[0]["verification_source"], "BLS")
         self.assertEqual(verify_candidates([good], [("employment", self.nfp, "Forex Factory")], self.now), [])
 
+    def test_official_override_uses_new_release_time_not_old_forecast(self):
+        stale = candidate("CPI", self.nfp - timedelta(days=1), forecast="1.2%")
+        result = verify_candidates([stale], [("cpi", self.nfp, "BLS")], self.now)
+        self.assertEqual(result[0]["verification_status"], "official_override")
+        self.assertEqual(result[0]["date_kst"], "2027-01-08")
+        self.assertEqual(result[0]["time_kst"], "22:30")
+        self.assertIsNone(result[0]["forecast"])
+        official_only = verify_candidates([], [("cpi", self.nfp, "BLS")], self.now)
+        self.assertEqual(official_only[0]["verification_status"], "official_only")
+        self.assertEqual(verify_candidates([candidate("ADP 고용", self.nfp)], [
+            ("adp", self.nfp + timedelta(days=1), "Forex Factory")], self.now), [])
+
+    def test_census_and_ism_explicit_release_tables(self):
+        census = """<table><tr><td>Advance Monthly Sales for Retail and Food Services</td>
+        <td>January 13, 2027</td><td>8:30 AM</td></tr>
+        <tr><td>New Residential Construction</td><td>January 15, 2027</td><td>8:30 AM</td></tr>
+        <tr><td>Manufacturers' Shipments, Inventories and Orders</td><td>January 14, 2027</td><td>10:00 AM</td></tr></table>"""
+        self.assertEqual(parse_census(census), [
+            ("retail", et(2027, 1, 13, 8, 30), "Census Bureau"),
+            ("housing", et(2027, 1, 15, 8, 30), "Census Bureau")])
+        ism = """<h2>2027 ISM PMI® Reports Release Dates</h2><p>10:00 a.m. ET</p>
+        <table><tr><td>January</td><td>Tuesday, Jan. 5*</td>
+        <td>Thursday, Jan. 7</td><td>Friday, Jan. 8</td></tr></table>"""
+        self.assertEqual(parse_ism(ism, {2027}), [
+            ("ism_manufacturing", et(2027, 1, 5, 10), "ISM"),
+            ("ism_services", et(2027, 1, 7, 10), "ISM")])
+        self.assertEqual(parse_ism(ism, {2028}), [])
+
     def test_ff_independent_only_and_exact_time(self):
         release = et(2027, 1, 8, 10)
         parsed = parse_ff([
-            {"country": "USD", "title": "ISM Manufacturing PMI", "date": release.isoformat(), "impact": "High"},
-            {"country": "EUR", "title": "ISM Manufacturing PMI", "date": release.isoformat(), "impact": "High"},
-            {"country": "USD", "title": "ISM Manufacturing PMI", "date": "2027-01-08", "impact": "High"},
+            {"country": "USD", "title": "ADP Non-Farm Employment Change", "date": release.isoformat(), "impact": "High"},
+            {"country": "EUR", "title": "ADP Non-Farm Employment Change", "date": release.isoformat(), "impact": "High"},
+            {"country": "USD", "title": "ADP Non-Farm Employment Change", "date": "2027-01-08", "impact": "High"},
         ])
         self.assertEqual(len(parsed), 1)
-        new = candidate("ISM 제조업 PMI", release)
+        new = candidate("ADP 고용", release)
         self.assertEqual(len(verify_candidates([new], parsed, self.now)), 1)
         self.assertEqual(verify_candidates([{**new, "source": "forexfactory"}], parsed, self.now), [])
         self.assertIsNone(aware("2027-01-08T10:00:00"))
@@ -129,13 +157,13 @@ END:VCALENDAR"""
 
     @patch("fact_reference._get_earnings_reference", return_value=({}, "none"))
     @patch("fact_reference.fetch_macro_calendar", return_value=[])
-    @patch("fact_reference.fetch_secondary")
+    @patch("fact_reference.fetch_secondary", return_value=[])
     def test_total_outage_no_hardcoded_fallback(self, secondary, _dashboard, _earnings):
         block, lookup = build_fact_reference("", self.now)
         self.assertEqual(lookup["macro"], [])
         self.assertTrue(lookup["macro_guard"])
-        self.assertIn("이중 확인된 항목 없음", block)
-        secondary.assert_not_called()
+        self.assertIn("공식 또는 독립 교차 확인된 항목 없음", block)
+        secondary.assert_called_once_with(self.now, days=7)
 
     @patch("fact_reference._get_earnings_reference", return_value=({}, "none"))
     @patch("fact_reference.fetch_secondary")
