@@ -7,6 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -127,25 +128,106 @@ class TemporaryOutage(Exception):
     """An unavailable upstream, never an empty schedule or a parser error."""
 
 
+class AccessDenied(ValueError):
+    """HTTP 403. Never qualifies for the single-provider outage exception."""
+
+
+# Publisher endpoints are constants. Do not allow arbitrary subdomains or
+# carry cookies/auth across hops. No redirects for the comparison feed.
+REDIRECT_CODES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 3
+
+
+def _redirect(origin, current, location):
+    if (not isinstance(location, str) or not location or len(location) > 2048
+            or re.search(r"[\x00-\x20\x7f\\]", location)):
+        raise ValueError("missing or malformed calendar location")
+    start = urlsplit(origin)
+    dest = urlsplit(urljoin(current, location))
+    allowed = {start.hostname}
+    if start.hostname == "www.ismworld.org":
+        allowed.add("ismworld.org")
+    if (start.scheme != "https" or origin == FF_URL or dest.scheme != "https"
+            or dest.hostname not in allowed or dest.port not in (None, 443)
+            or dest.username is not None or dest.password is not None
+            or dest.netloc.lower() not in (dest.hostname, dest.hostname + ":443")):
+        raise ValueError("untrusted calendar redirect")
+    # A sign-in or verification page is not an alternate release calendar.
+    if re.search(r"(?:^|/)(?:login|signin|sign-in|auth|captcha|challenge|cdn-cgi)(?:[./]|$)",
+                 unquote(dest.path), re.I):
+        raise ValueError("non-calendar redirect")
+    return dest._replace(fragment="").geturl()
+
+
 def _get(url):
-    # Only fixed public endpoints; no credentials or internal dashboard data sent.
-    with requests.get(url, timeout=(5, 10), stream=True,
-                      headers={"User-Agent": "Mozilla/5.0 (compatible; blogposting-calendar/3.0)",
-                               "Cache-Control": "no-cache"}, allow_redirects=False) as res:
-        if res.status_code in (408, 429) or 500 <= res.status_code < 600:
-            raise TemporaryOutage(f"HTTP {res.status_code}")
-        if res.status_code != 200:
-            raise ValueError(f"HTTP {res.status_code}")
-        data = bytearray()
-        for chunk in res.iter_content(65536):
-            data.extend(chunk)
-            if len(data) > 4 * 1024 * 1024:
-                raise ValueError("calendar response exceeds size limit")
-        return bytes(data).decode("utf-8-sig")
+    origin = url
+    seen = set()
+    for hop in range(MAX_REDIRECTS + 1):
+        if url in seen:
+            raise ValueError("calendar redirect loop")
+        seen.add(url)
+        with requests.get(url, timeout=(5, 10), stream=True,
+                          headers={"User-Agent": "Mozilla/5.0 (compatible; blogposting-calendar/3.0)",
+                                   "Cache-Control": "no-cache"}, allow_redirects=False) as res:
+            if res.status_code in REDIRECT_CODES:
+                if hop == MAX_REDIRECTS:
+                    raise ValueError("too many calendar redirects")
+                logger.info("공식 일정 HTTP %d 이동 응답: %s, %d회", res.status_code,
+                            urlsplit(origin).hostname, hop + 1)
+                url = _redirect(origin, url, res.headers.get("Location"))
+                continue
+            if res.status_code == 403:
+                raise AccessDenied("HTTP 403")
+            if res.status_code in (408, 429) or 500 <= res.status_code < 600:
+                raise TemporaryOutage(f"HTTP {res.status_code}")
+            if res.status_code != 200:
+                raise ValueError(f"HTTP {res.status_code}")
+            data = bytearray()
+            for chunk in res.iter_content(65536):
+                data.extend(chunk)
+                if len(data) > 4 * 1024 * 1024:
+                    raise ValueError("calendar response exceeds size limit")
+            return bytes(data).decode("utf-8-sig")
 
 
 def _event(key, dt, source):
     return (key, dt.astimezone(UTC), source)
+
+
+# Each page has the reference period, release date and Eastern release time.
+BLS_SERIES = {
+    "cpi": ("cpi", "Consumer Price Index"),
+    "ppi": ("ppi", "Producer Price Index"),
+    "eci": ("eci", "Employment Cost Index"),
+    "employment": ("empsit", "Employment Situation"),
+    "jolts": ("jolts", "Job Openings and Labor Turnover Survey"),
+}
+DOL_ARCHIVE = "https://oui.doleta.gov/unemploy/archive.asp"
+
+
+def parse_bls_series(html, key):
+    soup = BeautifulSoup(html, "html.parser")
+    expected = "Schedule of Releases for the " + BLS_SERIES[key][1]
+    if not any(publishers.clean(h).casefold() == expected.casefold()
+               for h in soup.find_all(["h1", "h2", "h3"])):
+        return []
+    result = []
+    for table in soup.select("table"):
+        if not re.search("Release Date Release Time", publishers.clean(table), re.I):
+            continue
+        for tr in table.select("tr"):
+            cells = [publishers.clean(c) for c in tr.find_all(["td", "th"], recursive=False)]
+            if len(cells) != 3 or re.search(r"cancel|postpon|tentative|TBD", " ".join(cells), re.I):
+                continue
+            day = re.fullmatch(r"([A-Za-z]+)\.? (\d{1,2}), (\d{4})", cells[1])
+            if not day or not re.fullmatch(r"\d{1,2}:\d{2} [AP]M", cells[2], re.I):
+                continue
+            try:
+                dt = datetime.strptime(f"{day[1][:3]} {day[2]} {day[3]} {cells[2]}", "%b %d %Y %I:%M %p")
+            except ValueError:
+                continue
+            result.append(_event(key, dt.replace(tzinfo=NY), "BLS"))
+    return result
 
 
 def parse_bls(html):
@@ -336,7 +418,8 @@ def parse_ff(payload):
         key = family(row.get("title"))
         dt = aware(row.get("date"))
         # Unknown/all-day/tentative activity cannot confirm a precise timestamp.
-        if key and dt and str(row.get("impact", "")).lower() in ("high", "medium", "low"):
+        if (key and dt and row.get("actual") in (None, "", "-", "—")
+                and str(row.get("impact", "")).lower() in ("high", "medium", "low")):
             events.append(_event(key, dt, "Forex Factory"))
     return events
 
@@ -352,10 +435,11 @@ class Query:
 
 class Secondary(list):
     """Events plus evidence for the exact family and ET month queried."""
-    def __init__(self, events=(), outages=(), blocked=()):
+    def __init__(self, events=(), outages=(), blocked=(), denied=()):
         super().__init__(events)
         self.outages = frozenset(outages)
         self.blocked = frozenset(blocked)
+        self.denied = frozenset(denied)
 
 
 def read_source(query):
@@ -366,6 +450,8 @@ def read_source(query):
             if not article:
                 return "empty", []
             html = _get(article)
+    except AccessDenied:
+        state, reason = "denied", "HTTP 403"
     except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as exc:
         state = "invalid"
         reason = type(exc).__name__
@@ -434,6 +520,22 @@ def fetch_secondary(now_kst, days=7):
         jobs.append(Query("ISM alternate", ISM_CALENDAR + "/", jobs[ism].parse, keys("ISM")))
         results.append(read_source(jobs[-1]))
 
+    # Only try additional published schedules when normal routes were
+    # refused. Never let a fallback hide a cancellation or an empty calendar.
+    denied_names = {j.name for j, (state, _) in zip(jobs, results) if state == "denied"}
+    alternate = []
+    if "BLS iCal" in denied_names and any(f"BLS {y}-{m:02d}" in denied_names for y, m in months):
+        for key, (slug, _) in BLS_SERIES.items():
+            alternate.append(Query(f"BLS {key}", f"https://www.bls.gov/schedule/news_release/{slug}.htm",
+                                   lambda s, k=key: parse_bls_series(s, k), (key,)))
+    if "DOL" in denied_names:
+        alternate.append(Query("DOL archive", DOL_ARCHIVE,
+                               lambda s: publishers.weekly(s, "jobless", first, last), keys("DOL")))
+    if alternate:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results.extend(pool.map(read_source, alternate))
+        jobs.extend(alternate)
+
     evidence = defaultdict(list)
     rows, blocked = [], set()
     # An old monthly listing must not resurrect a withdrawn iCal entry.
@@ -457,7 +559,9 @@ def fetch_secondary(now_kst, days=7):
             rows.append((key, dt, source))
     outages = {scope for scope, states in evidence.items() if set(states) == {"outage"}}
     logger.info("공식기관 일시 장애 대체 허용 범위: %s", sorted(outages))
-    return Secondary(rows, outages, blocked)
+    denied = {scope for scope, states in evidence.items() if set(states) == {"denied"}}
+    logger.info("공식 경로 모두 403, 독립 교차검증 필요: %s", sorted(denied))
+    return Secondary(rows, outages, blocked, denied)
 
 
 WEEKLY = {"jobless", "continuing", "oil", "gas"}
@@ -534,8 +638,20 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
         primary = event["source"]
         local = dt.astimezone(NY)
         if issuer:
-            if ((key, local.year, local.month) in getattr(secondary, "outages", ())
-                    and not official[key]):
+            scope = (key, local.year, local.month)
+            if official[key]:
+                continue
+            if scope in getattr(secondary, "denied", ()):
+                if primary == "kr.investing.com" and vendors[key] == {dt}:
+                    pair = "Investing.com + Forex Factory"
+                    add(key, dt, pair, f"{pair} 교차 확인 · {issuer} 접근 제한으로 공식 미확인",
+                        "cross_checked_403")
+                else:
+                    logger.info("공식기관 접근 제한, 독립 공급원 미확인 또는 불일치: %s", key)
+            elif scope in getattr(secondary, "outages", ()):
+                if primary == "kr.investing.com" and vendors[key] and vendors[key] != {dt}:
+                    logger.warning("공식기관 장애 중 독립 공급원 불일치, 제외: %s", key)
+                    continue
                 logger.warning("%s 공식기관 조회 장애로 대시보드 일정 사용: %s", issuer, key)
                 add(key, dt, primary, f"대시보드({primary}) · {issuer} 조회 장애로 공식 확인 전", "dashboard_outage")
             continue

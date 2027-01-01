@@ -9,7 +9,7 @@ fact_reference.py (v2)
    1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=8)
           date_kst / time_kst / datetime_utc 제공 (KST 기준)
    공식 일정을 확인하고, 해당 기관 조회 장애가 명시된 경우만 대시보드 잠정 일정 허용
-   공식 발표 일정 우선; 공식 출처 미지원 지표는 독립 공급원 일치 필수 (고정 일정 없음)
+   공식 발표 일정 우선; 공식 경로 전체 403 또는 미지원 지표는 독립 공급원 일치 필수 (고정 일정 없음)
 ② 기업 실적 발표
    1순위: Earnings Dashboard (report_date = 미국 현지 날짜, report_time = bmo/amc/"")
    2순위: Alpha Vantage EARNINGS_CALENDAR
@@ -747,7 +747,7 @@ def build_fact_reference(
     secondary_events = fetch_secondary(now_kst, days=7)
     verified_events = verify_candidates(calendar_events, secondary_events, now_kst, days=7)
     macro_upcoming = _build_macro_from_calendar(verified_events, today=today, window_days=min(window_days, 7))
-    macro_source = "공식 일정 우선, 장애 시 대시보드 잠정 일정, 미연결 지표는 독립 공급원 대조"
+    macro_source = "공식 일정 우선, 장애 시 대시보드 잠정 일정, 전체 접근 거부·미연결 지표는 독립 공급원 대조"
 
     # ── 기업 실적 ─────────────────────────────────────────────────────────
     try:
@@ -868,7 +868,7 @@ def build_fact_reference(
 
         lines += [
             "  ※ D+0과 [오늘 밤 창 내] 표시는 내부 검증용입니다. AI는 발표시점을 직접 서술하지 않습니다.",
-            "  ※ 날짜 및 시각은 공식 발표기관의 최신 일정 우선이며, 공식 출처 미지원 항목은 독립 공급원 일치 값만 사용합니다.",
+            "  ※ 날짜 및 시각은 공식 발표기관의 최신 일정 우선이며, 공식 경로 전체 접근 거부 또는 미지원 항목은 독립 공급원 일치 값만 사용합니다.",
             "  ※ datetime_utc를 이용해 한국시간을 다시 계산하지 마세요.",
             "  ※ 경제지표 발표 일정은 발행 직전 코드가 별도 표로 삽입합니다. 제목/본문에 직접 날짜·시간·상대적 발표시점 또는 발표 예정 문장을 쓰지 마세요. 뉴스의 추정 일정을 인용하지 마세요.",
         ]
