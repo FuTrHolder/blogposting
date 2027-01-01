@@ -120,7 +120,7 @@ export async function onRequestPost(context) {
            AND substr(COALESCE(marketing_progress.message, ''), 1, length('GitHub Actions 실행 요청 실패: HTTP ')) = 'GitHub Actions 실행 요청 실패: HTTP '
            AND substr(COALESCE(marketing_progress.message, ''), length('GitHub Actions 실행 요청 실패: HTTP ') + 1) GLOB '5[0-9][0-9]')
          AND (marketing_progress.status != 'running'
-              OR marketing_progress.updated_at < datetime('now', '-35 minutes'))`
+              OR marketing_progress.updated_at < datetime('now', '-50 minutes'))`
     )
       .bind(progressId, postDate, mode, attempt, post.title, post.content)
       .run();
