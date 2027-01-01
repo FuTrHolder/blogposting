@@ -81,11 +81,13 @@ OFFICIAL = {
     **dict.fromkeys(("pce", "gdp", "trade"), "BEA"),
     "fomc_decision": "Federal Reserve",
     "fomc_conference": "Federal Reserve",
-    **dict.fromkeys(("fomc_minutes", "industrial", "beige"), "Federal Reserve"),
+    **dict.fromkeys(("fomc_minutes", "industrial", "beige", "fed_speech"), "Federal Reserve"),
     **dict.fromkeys(("jobless", "continuing"), "DOL"),
     **dict.fromkeys(("oil", "gas"), "EIA"),
     **dict.fromkeys(("existing_home", "pending_home"), "NAR"),
     "michigan": "University of Michigan",
+    "philly": "Philadelphia Fed", "confidence": "The Conference Board",
+    "empire": "New York Fed", "leading": "The Conference Board", "adp": "ADP",
     **dict.fromkeys(("retail", "durable", "housing", "new_home"), "Census Bureau"),
     **dict.fromkeys(("ism_manufacturing", "ism_services"), "ISM"),
 }
@@ -94,7 +96,7 @@ OFFICIAL = {
 def family(title):
     name = str(title or "").strip()
     # Do not equate advance goods-only trade or a model estimate to official releases.
-    if re.search(r"cancelled|canceled|postponed|tentative|미정|취소|연기|gdpnow|goods trade balance|상품\s*무역|state employment|4.week|4주|nonfarm productivity|비농업\s*생산성", name, re.I):
+    if re.search(r"ADP.*(?:weekly|pulse|4.week|주간)|cancelled|canceled|postponed|tentative|미정|취소|연기|gdpnow|goods trade balance|상품\s*무역|state employment|4.week|4주|nonfarm productivity|비농업\s*생산성", name, re.I):
         return None
     # Distinguish continuing claims from generic jobless claims.
     for specific in ("continuing", "adp", "fomc_minutes", "fed_speech", "fomc_conference"):
@@ -156,10 +158,43 @@ def parse_bls(html):
     return events
 
 
+class ICalendarRows(list):
+    def __init__(self):
+        super().__init__()
+        self.withdrawn = set()
+
+
+def _calendar_row(block, issuer):
+    summary = re.search(r"^SUMMARY(?:;[^:\r\n]*)?:(.+)$", block, re.M)
+    start = re.search(r"^DTSTART([^:\r\n]*):(\d{8}T\d{6}Z?)\s*$", block, re.M)
+    if not summary or not start:
+        return None
+    name = summary.group(1)
+    # State GDP/personal income is not the national release.
+    if re.search(r"\b(?:state|county|territor)\w*\b", name, re.I) and not re.match(r"(?:Gross Domestic Product|GDP)\s*[, (]", name, re.I):
+        return None
+    if re.search(r"^(?:Gross Domestic Product|GDP) by (?:State|Industry)", name, re.I):
+        return None
+    key = family(name)
+    if OFFICIAL.get(key) != issuer:
+        return None
+    raw = start.group(2)
+    try:
+        if raw.endswith("Z"):
+            dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        elif "TZID=America/New_York" in start.group(1):
+            dt = datetime.strptime(raw, "%Y%m%dT%H%M%S").replace(tzinfo=NY)
+        else:
+            return None
+    except ValueError:
+        return None
+    return _event(key, dt, issuer)
+
+
 def _parse_issuer_ics(ics, issuer):
     """Read explicit DTSTART only (no guessed time, recurring or canceled rows)."""
     unfolded = re.sub(r"\r?\n[ \t]", "", ics)
-    events = []
+    events = ICalendarRows()
     # A later revision/cancellation wins even if an older version occurs last.
     versions = defaultdict(list)
     for i, block in enumerate(re.findall(r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT", unfolded, re.S)):
@@ -171,35 +206,16 @@ def _parse_issuer_ics(ics, issuer):
     for values in versions.values():
         latest = max(revision for revision, _ in values)
         variants = {block for revision, block in values if revision == latest}
-        if len(variants) != 1:
-            continue
-        block = variants.pop()
-        if re.search(r"^STATUS:(?:CANCELLED|TENTATIVE)|^RRULE:|^RECURRENCE-ID", block, re.M | re.I):
-            continue
-        summary = re.search(r"^SUMMARY(?:;[^:\r\n]*)?:(.+)$", block, re.M)
-        start = re.search(r"^DTSTART([^:\r\n]*):(\d{8}T\d{6}Z?)\s*$", block, re.M)
-        if not summary or not start:
-            continue
-        name = summary.group(1)
-        # State GDP/personal income is not the national release.
-        if re.search(r"\b(?:state|county|territor)\w*\b", name, re.I) and not re.match(r"(?:Gross Domestic Product|GDP)\s*[, (]", name, re.I):
-            continue
-        if re.search(r"^(?:Gross Domestic Product|GDP) by (?:State|Industry)", name, re.I):
-            continue
-        key = family(name)
-        if OFFICIAL.get(key) != issuer:
-            continue
-        raw = start.group(2)
-        try:
-            if raw.endswith("Z"):
-                dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-            elif "TZID=America/New_York" in start.group(1):
-                dt = datetime.strptime(raw, "%Y%m%dT%H%M%S").replace(tzinfo=NY)
-            else:
+        for revision, block in set(values):
+            event = _calendar_row(block, issuer)
+            if not event:
                 continue
-        except ValueError:
-            continue
-        events.append(_event(key, dt, issuer))
+            if (revision != latest or len(variants) != 1 or
+                    re.search(r"^STATUS:(?:CANCELLED|TENTATIVE)|^RRULE:|^RECURRENCE-ID", block, re.M | re.I)):
+                events.withdrawn.add(event)
+            else:
+                events.append(event)
+    events.withdrawn.difference_update(events)
     return events
 
 
@@ -338,6 +354,11 @@ class Secondary(list):
 def read_source(query):
     try:
         html = _get(query.url)
+        if query.url == publishers.ADP:
+            article = publishers.adp_article(html)
+            if not article:
+                return "empty", []
+            html = _get(article)
     except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as exc:
         state = "invalid"
         reason = type(exc).__name__
@@ -381,11 +402,19 @@ def fetch_secondary(now_kst, days=7):
         Query("EIA gas", publishers.GAS, lambda s: publishers.weekly(s, "gas", first, last), ("gas",)),
         Query("NAR", publishers.NAR, publishers.nar, keys("NAR")),
         Query("Michigan", publishers.MICHIGAN, publishers.michigan, keys("University of Michigan")),
+        Query("Philadelphia Fed", publishers.PHILLY, publishers.philly, ("philly",)),
+        Query("Consumer Confidence", publishers.CONFIDENCE, publishers.confidence, ("confidence",)),
+        Query("ADP", publishers.ADP, publishers.adp_time, ("adp",)),
+        Query("Conference Board", publishers.LEI, publishers.leading, ("leading",)),
         Query("Forex Factory", FF_URL, lambda s: parse_ff(json.loads(s))),
     ]
     for year, month in months:
         jobs.append(Query(f"BLS {year}-{month:02d}", BLS_MONTH.format(year=year, month=month),
                           parse_bls, keys("BLS"), (year, month)))
+        ny_url = publishers.NY_FED.format(month=date(year, month, 1).strftime("%b%y").lower())
+        jobs.append(Query(f"NY Fed {year}-{month:02d}", ny_url,
+                          lambda s, y=year, m=month: publishers.empire(s, y, m),
+                          ("empire",), (year, month)))
         url = publishers.FED_MONTH.format(year=year, month=date(year, month, 1).strftime("%B").lower())
         jobs.append(Query(f"Fed {year}-{month:02d}", url,
                           lambda s, y=year, m=month: publishers.fed_month(s, y, m),
@@ -400,6 +429,8 @@ def fetch_secondary(now_kst, days=7):
 
     evidence = defaultdict(list)
     rows, blocked = [], set()
+    # An old monthly listing must not resurrect a withdrawn iCal entry.
+    withdrawn = {item for _, events in results for item in getattr(events, "withdrawn", ())}
     annual_state, meeting_dates = results[next(i for i, j in enumerate(jobs) if j.name == "Fed meetings")]
     for job, (state, events) in zip(jobs, results):
         for key in job.keys:
@@ -408,6 +439,8 @@ def fetch_secondary(now_kst, days=7):
         if job.name == "Fed meetings":
             continue
         for key, dt, source in events:
+            if (key, dt, source) in withdrawn:
+                continue
             if key in ("fomc_decision", "fomc_conference"):
                 # Timing must come from the dated event. The annual page alone
                 # cannot establish either an announcement or a conference time.
@@ -416,6 +449,7 @@ def fetch_secondary(now_kst, days=7):
                     continue
             rows.append((key, dt, source))
     outages = {scope for scope, states in evidence.items() if set(states) == {"outage"}}
+    logger.info("공식기관 일시 장애 대체 허용 범위: %s", sorted(outages))
     return Secondary(rows, outages, blocked)
 
 
@@ -468,7 +502,7 @@ def verify_candidates(candidates, secondary, now_kst, days=7):
             logger.warning("공식기관 자체 일정 불일치: %s", key)
             continue
         dates = {dt for dt in official[key] if now_kst <= dt <= end}
-        ambiguous = (len(dates) > 1 and (key not in WEEKLY or
+        ambiguous = (key != "fed_speech" and len(dates) > 1 and (key not in WEEKLY or
                      any(b - a < timedelta(days=4) for a, b in zip(sorted(dates), sorted(dates)[1:]))))
         if ambiguous:
             logger.warning("발표 대상 기간을 구분할 수 없는 복수 공식 일정 제외: %s", key)

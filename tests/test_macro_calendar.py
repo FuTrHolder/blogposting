@@ -128,12 +128,12 @@ END:VCALENDAR"""
     def test_ff_independent_only_and_exact_time(self):
         release = et(2027, 1, 8, 10)
         parsed = parse_ff([
-            {"country": "USD", "title": "ADP Non-Farm Employment Change", "date": release.isoformat(), "impact": "High"},
-            {"country": "EUR", "title": "ADP Non-Farm Employment Change", "date": release.isoformat(), "impact": "High"},
-            {"country": "USD", "title": "ADP Non-Farm Employment Change", "date": "2027-01-08", "impact": "High"},
+            {"country": "USD", "title": "Chicago PMI", "date": release.isoformat(), "impact": "High"},
+            {"country": "EUR", "title": "Chicago PMI", "date": release.isoformat(), "impact": "High"},
+            {"country": "USD", "title": "Chicago PMI", "date": "2027-01-08", "impact": "High"},
         ])
         self.assertEqual(len(parsed), 1)
-        new = candidate("ADP 고용", release)
+        new = candidate("Chicago PMI", release)
         self.assertEqual(len(verify_candidates([new], parsed, self.now)), 1)
         self.assertEqual(verify_candidates([{**new, "source": "forexfactory"}], parsed, self.now), [])
         self.assertIsNone(aware("2027-01-08T10:00:00"))

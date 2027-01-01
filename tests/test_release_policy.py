@@ -3,12 +3,13 @@ from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import requests
+import issuer_schedules as publishers
 from issuer_schedules import weekly, fed_month, nar, michigan
 from macro_calendar import (
     KST, NY, Secondary, TemporaryOutage, verify_candidates, fetch_secondary,
     BLS_ICS, BEA_ICS, parse_bea, _get,
 )
-from fact_reference import build_fact_reference, _build_macro_from_calendar
+from fact_reference import build_fact_reference, fetch_macro_calendar
 from macro_editorial import append_verified_schedule
 from market_calendar import MarketCalendar, market_schedule_text, closed_session_claim, parse_nasdaq
 
@@ -79,8 +80,8 @@ class ReleasePolicy(unittest.TestCase):
         selected = verify_candidates([claim], rows, self.now)
         self.assertEqual(selected[0]["verification_source"], "DOL")
         self.assertEqual(selected[0]["date_kst"], "2026-12-28")
-        same = candidate("ADP 고용", old, "forexfactory")
-        self.assertFalse(verify_candidates([same],[("adp",old,"Forex Factory")],self.now))
+        same = candidate("Chicago PMI", old, "forexfactory")
+        self.assertFalse(verify_candidates([same],[("chicago",old,"Forex Factory")],self.now))
         self.assertFalse(verify_candidates([self.cpi], [("cpi",old,"BLS"),("cpi",self.release,"BLS")],self.now))
 
     def test_ics_revision_cancel_and_dedup(self):
@@ -124,6 +125,61 @@ class ReleasePolicy(unittest.TestCase):
         <h2>2027 Statistical News Release Schedule</h2><table><tr><td>Tue., May 11</td>
         <td>April Existing-Home Sales</td></tr></table>""")[0][0],"existing_home")
         self.assertEqual(michigan("Next data release: Friday, January 08, 2027 for Preliminary January data at 10am ET")[0][0],"michigan")
+
+
+    def test_withdrawn_bls_row_cannot_return_via_monthly_listing(self):
+        html = """<table><tr><td>Monday, December 28, 2026</td><td>08:30 AM</td>
+        <td>Consumer Price Index</td></tr></table>"""
+        old = "BEGIN:VEVENT\nUID:cpi\nSEQUENCE:1\nSUMMARY:CPI\nDTSTART:20261228T133000Z\nEND:VEVENT\n"
+        for revision, expected in [("STATUS:CANCELLED\n", []), ("DTSTART:20261229T133000Z\n", ["2026-12-29"])]:
+            def get(url):
+                if url == BLS_ICS:
+                    return old + "BEGIN:VEVENT\nUID:cpi\nSEQUENCE:2\nSUMMARY:CPI\n" + revision + "END:VEVENT\n"
+                if url.endswith("12_sched_list.htm"):
+                    return html
+                raise requests.Timeout()
+            with patch("macro_calendar._get", side_effect=get):
+                data = fetch_secondary(self.now)
+            self.assertEqual([r["date_kst"] for r in verify_candidates([self.cpi], data, self.now)], expected)
+
+    def test_outage_does_not_bypass_dashboard_age_or_source(self):
+        with patch("fact_reference.requests.get") as get:
+            for source, age, expect in [("forexfactory", 15, True), ("forexfactory", 16, False),
+                                        ("kr.investing.com", -3, False), ("estimated", 0, False)]:
+                get.return_value.json.return_value = dict(source=source,
+                    fetched_at=(self.now-timedelta(minutes=age)).isoformat(), events=[dict(self.cpi,event="CPI")])
+                dashboard = fetch_macro_calendar(self.now)
+                self.assertEqual(bool(verify_candidates(dashboard,self.down,self.now)),expect)
+
+    def test_adp_confidence_leading_and_fed_calendars(self):
+        link = '<a href="/2026-12-02-ADP-National-Employment-Report-Private-Sector-Employment-Increased-by-76%2C000-Jobs-in-November">ADP National Employment Report: Private-Sector Employment</a>'
+        self.assertTrue(publishers.adp_article(link).startswith("https://mediacenter.adp.com/"))
+        self.assertIsNone(publishers.adp_article(link.replace('href="/','href="https://example.org/')))
+        adp = publishers.adp_time("The December 2026 ADP National Employment Report will be released on January 6, 2027 at 8:15 a.m. ET.")
+        self.assertEqual(adp[0][1], datetime(2027,1,6,8,15,tzinfo=NY))
+        conf = "Source: December 2026 Consumer Confidence Survey® The next release is Tuesday, January 26th at 10 AM ET."
+        self.assertEqual(publishers.confidence(conf)[0][1], datetime(2027,1,26,10,tzinfo=NY))
+        self.assertFalse(publishers.confidence(conf.replace("Tuesday","Sunday")))
+        lei = "Leading Economic Index The next release is scheduled for Thursday, January 21, 2027, at 10 A.M. ET."
+        self.assertEqual(publishers.leading(lei)[0][0], "leading")
+        philly = "Release Calendar Jan 14 2027 Historical Revisions: Manufacturing Business Outlook Survey 8:30 a.m. Jan 21 2027 January Manufacturing Business Outlook Survey 8:30 a.m. See full calendar"
+        self.assertEqual(publishers.philly(philly),[("philly",datetime(2027,1,21,8,30,tzinfo=NY),"Philadelphia Fed")])
+        ny = "January 2027 <table><tr><td>15 Empire State Manufacturing Survey (08:30)</td></tr></table>"
+        self.assertEqual(publishers.empire(ny,2027,1)[0][1],datetime(2027,1,15,8,30,tzinfo=NY))
+        self.assertFalse(publishers.empire(ny,2026,1))
+        fed = "<h4>January 2027</h4><div><p>3:15 p.m.</p><b>Speech - Governor Example</b><div>8</div></div>"
+        self.assertEqual(fed_month(fed,2027,1)[0][0],"fed_speech")
+
+    def test_eia_weekly_only_with_current_exception_schedule(self):
+        gas = """The standard release time and day of the week will be at 10:30 a.m. eastern time on Thursdays with the following exceptions.
+        <table><tr><th>Alternate release date</th><th>Release time</th></tr>
+        <tr><td>December 29, 2025</td><td>12:00 PM</td></tr>
+        <tr><td>December 31, 2025</td><td>12:00 PM</td></tr>
+        <tr><td>November 10, 2027</td><td>12:00 PM</td></tr></table>"""
+        self.assertEqual(weekly(gas,"gas",date(2027,1,4),date(2027,1,10)),
+                         [("gas",datetime(2027,1,7,10,30,tzinfo=NY),"EIA")])
+        self.assertEqual(weekly(gas,"gas",date(2027,11,8),date(2027,11,14)),
+                         [("gas",datetime(2027,11,10,12,tzinfo=NY),"EIA")])
 
 
 class HolidayPolicy(unittest.TestCase):
