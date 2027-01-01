@@ -124,7 +124,7 @@ def _fmt_et(dt: datetime) -> str:
 
 def _expected_last_session_date(now_utc: datetime) -> date:
     """Compatibility for standalone callers; main supplies the shared snapshot."""
-    return load_market_calendar().last_completed(now_utc).day
+    return load_market_calendar(now_utc).last_completed(now_utc).day
 
 
 def _entry(
@@ -311,7 +311,7 @@ class NewsFetcher:
         mode = _resolve_mode(mode)
         now_utc = (reference_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
         if self.market_calendar is None and mode == "evening":
-            self.market_calendar = load_market_calendar()
+            self.market_calendar = load_market_calendar(now_utc)
         expected = (self.market_calendar.last_completed(now_utc).day
                     if self.market_calendar else _expected_last_session_date(now_utc))
         summary: dict = {}

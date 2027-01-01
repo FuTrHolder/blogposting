@@ -220,7 +220,7 @@ def compute_reference_times(
         "%Y-%m-%d %H:%M %Z"
     )
 
-    calendar = calendar or load_market_calendar()
+    calendar = calendar or load_market_calendar(now_kst)
     market_schedule = calendar.reference(now_kst)
     last_trading_day = datetime.fromisoformat(market_schedule["last_session_date"])
     us_market_date = last_trading_day.strftime("%Y년 %m월 %d일")
@@ -407,7 +407,7 @@ def main():
     _CTX["mode"] = mode
     _progress(0, "원고 작성 워크플로우 시작")
     _stage("미국 거래소 휴장일 및 거래일 확인")
-    calendar = load_market_calendar()
+    calendar = load_market_calendar(now_kst)
     ref = compute_reference_times(now_kst, calendar)
 
     korean_date = ref[

@@ -18,6 +18,7 @@ NY = ZoneInfo("America/New_York")
 KST = ZoneInfo("Asia/Seoul")
 UTC = timezone.utc
 BLS_MONTH = "https://www.bls.gov/schedule/{year}/{month:02d}_sched_list.htm"
+BLS_ICS = "https://www.bls.gov/schedule/news_release/bls.ics"
 BEA_ICS = "https://www.bea.gov/news/schedule/ics/online-calendar-subscription.ics"
 FED_CALENDAR = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 CENSUS_CALENDAR = "https://www.census.gov/economic-indicators/calendar-listview.html"
@@ -146,7 +147,7 @@ def parse_bls(html):
     return events
 
 
-def parse_bea(ics):
+def _parse_issuer_ics(ics, issuer):
     """Read explicit DTSTART only (no guessed time, recurring or canceled rows)."""
     unfolded = re.sub(r"\r?\n[ \t]", "", ics)
     events = []
@@ -164,7 +165,7 @@ def parse_bea(ics):
         if re.search(r"^(?:Gross Domestic Product|GDP) by (?:State|Industry)", name, re.I):
             continue
         key = family(name)
-        if OFFICIAL.get(key) != "BEA":
+        if OFFICIAL.get(key) != issuer:
             continue
         raw = start.group(2)
         try:
@@ -176,8 +177,16 @@ def parse_bea(ics):
                 continue
         except ValueError:
             continue
-        events.append(_event(key, dt, "BEA"))
+        events.append(_event(key, dt, issuer))
     return events
+
+
+def parse_bea(ics):
+    return _parse_issuer_ics(ics, "BEA")
+
+
+def parse_bls_ics(ics):
+    return _parse_issuer_ics(ics, "BLS")
 
 
 def parse_fed(html, years):
@@ -295,7 +304,8 @@ def fetch_secondary(now_kst, days=7):
     months = {(first.year, first.month), (last.year, last.month)}
     jobs = [(f"BLS {y}-{m:02d}", BLS_MONTH.format(year=y, month=m), parse_bls)
             for y, m in sorted(months)]
-    jobs += [("BEA", BEA_ICS, parse_bea),
+    jobs += [("BLS iCal", BLS_ICS, parse_bls_ics),
+             ("BEA", BEA_ICS, parse_bea),
              ("Federal Reserve", FED_CALENDAR, lambda s: parse_fed(s, {first.year, last.year})),
              ("Census Bureau", CENSUS_CALENDAR, parse_census),
              ("ISM", ISM_CALENDAR, lambda s: parse_ism(s, {first.year, last.year})),
@@ -303,14 +313,30 @@ def fetch_secondary(now_kst, days=7):
     def load(job):
         name, url, parser = job
         try:
-            result = parser(_get(url))
+            try:
+                result = parser(_get(url))
+            except ValueError:
+                if name != "ISM":
+                    raise
+                # Try the alternate canonical spelling, not an arbitrary redirect.
+                result = parser(_get(url + "/"))
             logger.info("경제지표 2차 출처 %s: %d건 파싱", name, len(result))
             return result
         except Exception as exc:
             logger.warning("경제지표 2차 출처 %s 조회 실패: %s", name, type(exc).__name__)
             return []
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        return [event for results in pool.map(load, jobs) for event in results]
+        results = list(pool.map(load, jobs))
+    # Prefer the BLS auto-updated subscription for release families/months
+    # actually present in it, retain monthly schedule for uncovered families.
+    ical = [event for job, rows in zip(jobs, results) if job[0] == "BLS iCal" for event in rows]
+    def month_key(event):
+        dt = event[1].astimezone(NY)
+        return event[0], dt.year, dt.month
+    ical_keys = {month_key(event) for event in ical}
+    return [event for job, rows in zip(jobs, results) for event in rows
+            if not (job[0].startswith("BLS ") and job[0] != "BLS iCal"
+                    and month_key(event) in ical_keys)]
 
 
 def verify_candidates(candidates, secondary, now_kst, days=7):

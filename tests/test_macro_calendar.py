@@ -5,7 +5,7 @@ from unittest.mock import patch, Mock
 
 from macro_calendar import (
     NY, KST, aware, family, parse_bls, parse_bea, parse_fed,
-    parse_ff, parse_census, parse_ism, verify_candidates,
+    parse_ff, parse_census, parse_ism, parse_bls_ics, verify_candidates,
 )
 from macro_editorial import schedule_claims, append_verified_schedule
 from fact_reference import fetch_macro_calendar, build_fact_reference
@@ -65,6 +65,19 @@ END:VCALENDAR"""
         self.assertEqual([x[0] for x in items], ["gdp", "pce"])
         self.assertEqual(items[0][1], et(2027, 1, 28, 8, 30))
         self.assertEqual(items[1][1], et(2027, 6, 25, 8, 30))
+
+    def test_bls_official_ics_alternate(self):
+        data = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:Employment Situation for December 2026
+DTSTART:20270108T133000Z
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:State Employment and Unemployment
+DTSTART:20270108T133000Z
+END:VEVENT
+END:VCALENDAR"""
+        self.assertEqual(parse_bls_ics(data), self.nfp_source)
 
     def test_fed_revised_schedule_and_strategy_only(self):
         html = """<div class="panel"><h4>2027 FOMC Meetings</h4>

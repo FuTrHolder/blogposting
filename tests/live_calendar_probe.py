@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO)
 now = datetime.now(timezone.utc)
 success = True
 try:
-    calendar = load_market_calendar()
+    calendar = load_market_calendar(now)
     print("Exchange calendar verified:", market_schedule_text(calendar.reference(now)), flush=True)
 except MarketCalendarUnavailable as e:
     print("::warning::Exchange calendar unavailable:", str(e), flush=True)

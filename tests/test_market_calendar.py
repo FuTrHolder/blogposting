@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from market_calendar import (
     NY, KST, MarketCalendar, MarketCalendarUnavailable, parse_nasdaq, parse_nyse,
-    parse_cboe, market_schedule_text, closed_session_claim, EARLY_UNKNOWN,
+    parse_cboe, market_schedule_text, closed_session_claim, EARLY_UNKNOWN, load_market_calendar,
 )
 from fact_reference import _earnings_timing
 
@@ -60,6 +60,25 @@ class MarketCalendarTests(unittest.TestCase):
         self.assertIn("휴장", market_schedule_text(ref))
         self.assertIsNone(self.calendar.session(date(2027,7,5)).close)
         self.assertIsNone(self.calendar.session(date(2027,6,18)).close)
+
+    def test_archive_fills_only_uncovered_previous_year(self):
+        # The old archive supplies last year's dates but must not override any
+        # current-year exchange information (possible schedule revisions).
+        def fake_get(url):
+            if "ir.theice.com" in url:
+                self.assertIn("/2025/NYSE-Group-Announces-2026-2027-and-2028", url)
+                return "archive"
+            return "current"
+        def fake_nyse(html):
+            return {2026: {}, 2027: {}} if html == "archive" else self.nasdaq
+        with (patch("market_calendar._get", side_effect=fake_get),
+              patch("market_calendar.parse_nyse", side_effect=fake_nyse),
+              patch("market_calendar.parse_nasdaq", return_value={}),
+              patch("market_calendar.parse_cboe", return_value={})):
+            calendar = load_market_calendar(et(2027,1,1,8))
+        self.assertEqual(calendar.reference(et(2027,1,1,8))["last_session_date"], "2026-12-31")
+        self.assertIsNone(calendar.session(date(2027,1,1)).close)
+        self.assertNotIn("NYSE 공식 과거 공지(ICE)", calendar.session(date(2027,1,1)).source)
 
     def test_early_close_and_dst(self):
         self.assertEqual(self.calendar.last_completed(et(2027,11,26,12)).day, date(2027,11,24))

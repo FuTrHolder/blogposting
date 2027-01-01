@@ -294,7 +294,7 @@ class MarketCalendar:
         }
 
 
-def load_market_calendar():
+def load_market_calendar(reference_time=None):
     """Fresh once per Actions run; no disk cache or static fallback."""
     jobs = [("NYSE", NYSE_URL, parse_nyse), ("Nasdaq", NASDAQ_URL, parse_nasdaq),
             ("Cboe", CBOE_URL, parse_cboe)]
@@ -308,7 +308,23 @@ def load_market_calendar():
             logger.warning("미국 거래소 캘린더 %s 조회/파싱 실패: %s", name, type(exc).__name__)
             return name, {}
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        return MarketCalendar(dict(pool.map(load, jobs)))
+        sources = dict(pool.map(load, jobs))
+    # At a year boundary the rolling exchange pages may drop the prior year.
+    # Fetch the parent exchange's official publication dynamically by year,
+    # only for already past years missing from every current exchange page.
+    # An older press release must never override a current exchange schedule.
+    today = (reference_time or datetime.now(NY)).astimezone(NY).date()
+    covered = {year for years in sources.values() for year in years}
+    previous = (today - timedelta(days=15)).year
+    if previous < today.year and previous not in covered:
+        for start in (previous, previous - 1):
+            url = (f"https://ir.theice.com/press/news-details/{start-1}/"
+                   f"NYSE-Group-Announces-{start}-{start+1}-and-{start+2}-Holiday-and-Early-Closings-Calendar/default.aspx")
+            name, years = load(("NYSE 공식 과거 공지(ICE)", url, parse_nyse))
+            if previous in years:
+                sources[name] = {previous: years[previous]}
+                break
+    return MarketCalendar(sources)
 
 
 def market_schedule_text(info):
