@@ -41,8 +41,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'repository_dispatch'
 
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     permissions:
       contents: write
@@ -59,34 +59,15 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      # Ubuntu 미러 일시 장애(연결 거부/타임아웃)로 설치가 실패하는 경우가 있어
-      # apt 자체 재시도 + 전체 재시도(최대 4회)를 적용합니다. 모두 무료입니다.
-      - name: 🎬 FFmpeg + 한글 폰트 설치 (재시도형)
+      - name: 🎬 FFmpeg 및 한글 폰트 확인 · 미러 전환
         id: m_apt
-        run: |
-          ok=0
-          for i in 1 2 3 4; do
-            if sudo apt-get update -qq -o Acquire::Retries=5 \
-              && sudo apt-get install -y --no-install-recommends --fix-missing \
-                   -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
-                   ffmpeg fonts-noto-cjk; then
-              ok=1
-              break
-            fi
-            echo "::warning::apt 설치 실패 (${i}/4) — 20초 후 재시도"
-            sleep 20
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::error::apt 설치가 4회 모두 실패했습니다 (Ubuntu 미러 장애 가능성)"
-            exit 1
-          fi
-          command -v ffmpeg && command -v ffprobe
-          echo "✅ Noto Sans CJK 폰트 확인:"
-          fc-list :lang=ko | head -3
+        timeout-minutes: 10
+        run: bash marketing/setup_media.sh
 
       - name: 📦 패키지 설치
         id: m_pip
-        run: pip install -r marketing/requirements.txt
+        timeout-minutes: 6
+        run: python -m pip install --timeout 20 --retries 2 -r marketing/requirements.txt
 
       - name: 📁 디렉토리 준비
         id: m_dirs
@@ -162,7 +143,7 @@ jobs:
       # 대시보드의 "마케팅 실행" 버튼이 계속 잠깁니다. 이를 방지합니다.
       # - main_marketing.py 자체가 실패한 경우는 파이썬이 남긴 상세 메시지를 보존하기 위해
       #   덮어쓰지 않습니다(취소/타임아웃 제외). 그 경우의 잔여 'running'은
-      #   대시보드의 stale 판정(35분)이 처리합니다.
+      #   대시보드의 stale 판정(50분)이 처리합니다.
       # - 시크릿은 env로만 전달하고 로그에 출력하지 않습니다. JSON은 jq --arg로 안전하게 생성합니다.
       - name: 🚨 중단 지점을 대시보드에 기록
         if: failure() || cancelled()
@@ -205,7 +186,7 @@ jobs:
           fi
 
           if [ "$JOB_STATUS" = "cancelled" ]; then
-            MSG="마케팅 워크플로우 중단: 실행 취소 또는 시간 초과(30분) — 단계: ${FAILED}"
+            MSG="마케팅 워크플로우 중단: 실행 취소 또는 시간 초과(최대 45분) — 단계: ${FAILED}"
           else
             MSG="마케팅 워크플로우 중단: '${FAILED}' 단계 실패 (GitHub Actions 로그 확인)"
           fi

@@ -1372,8 +1372,8 @@ async function loadMarketing(postDate, mode) {
 
 const MARKETING_PROGRESS_POLL_INTERVAL_MS = 3000;
 
-// 워크플로우 timeout(30분)보다 길게 신호가 없으면 중단된 것으로 간주
-const MARKETING_PROGRESS_STALE_MS = 35 * 60 * 1000;
+// 워크플로우 timeout(45분)보다 길게 신호가 없으면 중단된 것으로 간주
+const MARKETING_PROGRESS_STALE_MS = 50 * 60 * 1000;
 
 function dispatchNeedsReview(progress) {
   return progress?.status === "dispatch_unknown" ||
@@ -1407,7 +1407,7 @@ function isMarketingProgressStale(progress) {
 // 중단된(stale) 진행 상태를 화면에 반영하고 버튼을 복구합니다.
 function handleStaleMarketingProgress(progress) {
   const msg =
-    "35분 이상 진행 신호가 없습니다. 워크플로우가 중단(설치 실패, 시간 초과 등)되었을 수 있습니다. " +
+    "50분 이상 진행 신호가 없습니다. 워크플로우가 중단(설치 실패, 시간 초과 등)되었을 수 있습니다. " +
     "GitHub Actions를 확인한 뒤 다시 실행하세요.";
 
   updateMarketingProgress(progress.step, "failed", msg);
