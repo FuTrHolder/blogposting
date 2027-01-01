@@ -218,7 +218,7 @@ END:VCALENDAR"""
             post = generator.generate_post(**kwargs)
             self.assertEqual(call.call_count, 2)
             self.assertNotIn("오늘 밤 CPI가 발표", post["content"])
-            self.assertIn("확인되지 않아", post["content"])
+            self.assertIn("현재 확인할 수 있는 발표 일정이 없습니다.", post["content"])
 
     def test_deterministic_section_only_verified_and_within_tonight(self):
         now = datetime(2027, 1, 8, 21, tzinfo=KST)
@@ -234,7 +234,7 @@ END:VCALENDAR"""
         self.assertTrue(output.startswith("<p>시장 요약</p>"))
         self.assertTrue(output.endswith("<blockquote>면책조항</blockquote>"))
         lookup["macro"] = []
-        self.assertIn("확인되지 않아", append_verified_schedule(base, lookup, "evening")["content"])
+        self.assertIn("오늘 밤 시간대에 확인된 발표 일정은 없습니다.", append_verified_schedule(base, lookup, "evening")["content"])
 
 
 if __name__ == "__main__":
