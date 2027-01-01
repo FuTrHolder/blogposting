@@ -1,9 +1,7 @@
-"""Live cross-validation of US macro release times, without guessed schedules.
-
-The dashboard supplies candidates, not authority. BLS/BEA/Fed-covered releases
-use their issuer's live schedule, even when the dashboard is delayed or absent;
-other recognised indicators require a distinct matching live Forex Factory feed.
-"""
+"""Issuer-first scheduling with explicit, scoped transport-outage evidence."""
+import issuer_schedules as publishers
+from collections import defaultdict
+from dataclasses import dataclass
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -49,9 +47,9 @@ ALIASES = {
     "ism_services": r"ism (?:services|non.manufacturing)|ism\s*서비스업",
     "industrial": r"industrial production|capacity utilization|산업\s*생산|설비\s*가동률",
     "housing": r"building permits|housing starts|건축\s*허가|주택\s*착공",
-    "existing_home": r"existing home sales|기존\s*주택\s*판매",
+    "existing_home": r"existing[- ]home sales|기존\s*주택\s*판매",
     "new_home": r"new home sales|신규\s*주택\s*판매",
-    "pending_home": r"pending home sales|계류\s*주택\s*판매",
+    "pending_home": r"pending[- ]home sales|계류\s*주택\s*판매",
     "confidence": r"consumer confidence|소비자\s*신뢰",
     "michigan": r"(?:michigan|uom).*(?:sentiment|consumer|inflation)|미시간대",
     "philly": r"philly fed|philadelphia fed|필라델피아\s*연준",
@@ -83,6 +81,11 @@ OFFICIAL = {
     **dict.fromkeys(("pce", "gdp", "trade"), "BEA"),
     "fomc_decision": "Federal Reserve",
     "fomc_conference": "Federal Reserve",
+    **dict.fromkeys(("fomc_minutes", "industrial", "beige"), "Federal Reserve"),
+    **dict.fromkeys(("jobless", "continuing"), "DOL"),
+    **dict.fromkeys(("oil", "gas"), "EIA"),
+    **dict.fromkeys(("existing_home", "pending_home"), "NAR"),
+    "michigan": "University of Michigan",
     **dict.fromkeys(("retail", "durable", "housing", "new_home"), "Census Bureau"),
     **dict.fromkeys(("ism_manufacturing", "ism_services"), "ISM"),
 }
@@ -91,7 +94,7 @@ OFFICIAL = {
 def family(title):
     name = str(title or "").strip()
     # Do not equate advance goods-only trade or a model estimate to official releases.
-    if re.search(r"gdpnow|goods trade balance|상품\s*무역|state employment|4.week|4주|nonfarm productivity|비농업\s*생산성", name, re.I):
+    if re.search(r"cancelled|canceled|postponed|tentative|미정|취소|연기|gdpnow|goods trade balance|상품\s*무역|state employment|4.week|4주|nonfarm productivity|비농업\s*생산성", name, re.I):
         return None
     # Distinguish continuing claims from generic jobless claims.
     for specific in ("continuing", "adp", "fomc_minutes", "fed_speech", "fomc_conference"):
@@ -111,11 +114,17 @@ def aware(value):
         return None
 
 
+class TemporaryOutage(Exception):
+    """An unavailable upstream, never an empty schedule or a parser error."""
+
+
 def _get(url):
     # Only fixed public endpoints; no credentials or internal dashboard data sent.
     with requests.get(url, timeout=(5, 10), stream=True,
                       headers={"User-Agent": "Mozilla/5.0 (compatible; blogposting-calendar/3.0)",
                                "Cache-Control": "no-cache"}, allow_redirects=False) as res:
+        if res.status_code in (408, 429) or 500 <= res.status_code < 600:
+            raise TemporaryOutage(f"HTTP {res.status_code}")
         if res.status_code != 200:
             raise ValueError(f"HTTP {res.status_code}")
         data = bytearray()
@@ -151,8 +160,21 @@ def _parse_issuer_ics(ics, issuer):
     """Read explicit DTSTART only (no guessed time, recurring or canceled rows)."""
     unfolded = re.sub(r"\r?\n[ \t]", "", ics)
     events = []
-    for block in re.findall(r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT", unfolded, re.S):
-        if re.search(r"^STATUS:CANCELLED|^RRULE:", block, re.M | re.I):
+    # A later revision/cancellation wins even if an older version occurs last.
+    versions = defaultdict(list)
+    for i, block in enumerate(re.findall(r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT", unfolded, re.S)):
+        uid = re.search(r"^UID:(.+)$", block, re.M)
+        seq = re.search(r"^SEQUENCE:(\d+)", block, re.M)
+        stamp = re.search(r"^(?:LAST-MODIFIED|DTSTAMP):(\d{8}T\d{6}Z)", block, re.M)
+        versions[uid[1].strip() if uid else i].append(
+            ((int(seq[1]) if seq else 0, stamp[1] if stamp else ""), block))
+    for values in versions.values():
+        latest = max(revision for revision, _ in values)
+        variants = {block for revision, block in values if revision == latest}
+        if len(variants) != 1:
+            continue
+        block = variants.pop()
+        if re.search(r"^STATUS:(?:CANCELLED|TENTATIVE)|^RRULE:|^RECURRENCE-ID", block, re.M | re.I):
             continue
         summary = re.search(r"^SUMMARY(?:;[^:\r\n]*)?:(.+)$", block, re.M)
         start = re.search(r"^DTSTART([^:\r\n]*):(\d{8}T\d{6}Z?)\s*$", block, re.M)
@@ -189,11 +211,11 @@ def parse_bls_ics(ics):
     return _parse_issuer_ics(ics, "BLS")
 
 
-def parse_fed(html, years):
+def fed_meeting_dates(html, years):
     """Use meeting dates from the live Fed panel; exclude strategy-only meetings."""
     soup = BeautifulSoup(html, "html.parser")
     events = []
-    months = {datetime(2000, m, 1).strftime("%B"): m for m in range(1, 13)}
+    months = {datetime(2000, m, 1).strftime(fmt): m for m in range(1, 13) for fmt in ("%B", "%b")}
     for heading in soup.find_all(re.compile("^h[1-6]$")):
         match = re.fullmatch(r"(\d{4}) FOMC Meetings", heading.get_text(" ", strip=True))
         if not match or int(match[1]) not in years:
@@ -208,13 +230,12 @@ def parse_fed(html, years):
             date_node = row.select_one(".fomc-meeting__date")
             if not month_node or not date_node:
                 continue
-            month = months.get(month_node.get_text(" ", strip=True))
+            month = months.get(month_node.get_text(" ", strip=True).split("/")[-1])
             days = re.fullmatch(r"\d{1,2}\s*[-–]\s*(\d{1,2})\s*\*?", date_node.get_text(" ", strip=True))
             if not month or not days or re.search(r"strategy|cancell", row.get_text(" ", strip=True), re.I):
                 continue
             try:
-                for key, minute in (("fomc_decision", 0), ("fomc_conference", 30)):
-                    events.append(_event(key, datetime(year, month, int(days[1]), 14, minute, tzinfo=NY), "Federal Reserve"))
+                events.append(date(year, month, int(days[1])))
             except ValueError:
                 continue
     return events
@@ -234,7 +255,7 @@ def parse_census(html):
         if len(cells) < 3:
             continue
         key = next((key for key, pattern in patterns.items() if re.search(pattern, cells[0], re.I)), None)
-        if not key:
+        if not key or re.search(r"cancel|postpon|TBD", " ".join(cells), re.I):
             continue
         try:
             dt = datetime.strptime(f"{cells[1]} {cells[2]}", "%B %d, %Y %I:%M %p").replace(tzinfo=NY)
@@ -297,135 +318,189 @@ def parse_ff(payload):
     return events
 
 
+@dataclass(frozen=True)
+class Query:
+    name: str
+    url: str
+    parse: object
+    keys: tuple = ()
+    month: tuple | None = None
+
+
+class Secondary(list):
+    """Events plus evidence for the exact family and ET month queried."""
+    def __init__(self, events=(), outages=(), blocked=()):
+        super().__init__(events)
+        self.outages = frozenset(outages)
+        self.blocked = frozenset(blocked)
+
+
+def read_source(query):
+    try:
+        html = _get(query.url)
+    except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as exc:
+        state = "invalid"
+        reason = type(exc).__name__
+    except (TemporaryOutage, requests.Timeout, requests.ConnectionError, TimeoutError) as exc:
+        state = "outage"
+        reason = str(exc) if isinstance(exc, TemporaryOutage) else type(exc).__name__
+    except Exception as exc:
+        state = "invalid"
+        reason = str(exc) if type(exc) is ValueError and str(exc).startswith("HTTP ") else type(exc).__name__
+    else:
+        try:
+            rows = query.parse(html)
+        except Exception as exc:
+            logger.warning("공식 일정 파싱 오류 %s: %s", query.name, type(exc).__name__)
+            return "invalid", []
+        logger.info("경제지표 2차 출처 %s: %d건 파싱", query.name, len(rows))
+        return ("ok" if rows else "empty"), rows
+    logger.warning("경제지표 2차 출처 %s 조회 %s: %s", query.name, state, reason)
+    return state, []
+
+
 def fetch_secondary(now_kst, days=7):
     import json
-    first = (now_kst - timedelta(days=1)).astimezone(NY).date()
+    first = now_kst.astimezone(NY).date()
     last = (now_kst + timedelta(days=days)).astimezone(NY).date()
-    months = {(first.year, first.month), (last.year, last.month)}
-    jobs = [(f"BLS {y}-{m:02d}", BLS_MONTH.format(year=y, month=m), parse_bls)
-            for y, m in sorted(months)]
-    jobs += [("BLS iCal", BLS_ICS, parse_bls_ics),
-             ("BEA", BEA_ICS, parse_bea),
-             ("Federal Reserve", FED_CALENDAR, lambda s: parse_fed(s, {first.year, last.year})),
-             ("Census Bureau", CENSUS_CALENDAR, parse_census),
-             ("ISM", ISM_CALENDAR, lambda s: parse_ism(s, {first.year, last.year})),
-             ("Forex Factory", FF_URL, lambda s: parse_ff(json.loads(s)))]
-    def load(job):
-        name, url, parser = job
-        try:
-            try:
-                result = parser(_get(url))
-            except ValueError:
-                if name != "ISM":
-                    raise
-                # Try the alternate canonical spelling, not an arbitrary redirect.
-                result = parser(_get(url + "/"))
-            logger.info("경제지표 2차 출처 %s: %d건 파싱", name, len(result))
-            return result
-        except Exception as exc:
-            logger.warning("경제지표 2차 출처 %s 조회 실패: %s", name, type(exc).__name__)
-            return []
-    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        results = list(pool.map(load, jobs))
-    # Prefer the BLS auto-updated subscription for release families/months
-    # actually present in it, retain monthly schedule for uncovered families.
-    ical = [event for job, rows in zip(jobs, results) if job[0] == "BLS iCal" for event in rows]
-    def month_key(event):
-        dt = event[1].astimezone(NY)
-        return event[0], dt.year, dt.month
-    ical_keys = {month_key(event) for event in ical}
-    return [event for job, rows in zip(jobs, results) for event in rows
-            if not (job[0].startswith("BLS ") and job[0] != "BLS iCal"
-                    and month_key(event) in ical_keys)]
+    months = sorted({(first.year, first.month), (last.year, last.month)})
+    years = {first.year, last.year}
+
+    def keys(issuer):
+        return tuple(key for key, name in OFFICIAL.items() if name == issuer)
+
+    jobs = [
+        Query("BLS iCal", BLS_ICS, parse_bls_ics, keys("BLS")),
+        Query("BEA", BEA_ICS, parse_bea, keys("BEA")),
+        Query("Fed meetings", FED_CALENDAR, lambda s: fed_meeting_dates(s, years),
+              ("fomc_decision", "fomc_conference")),
+        Query("Census Bureau", CENSUS_CALENDAR, parse_census, keys("Census Bureau")),
+        Query("ISM", ISM_CALENDAR, lambda s: parse_ism(s, years), keys("ISM")),
+        Query("DOL", publishers.DOL, lambda s: publishers.weekly(s, "jobless", first, last), keys("DOL")),
+        Query("EIA petroleum", publishers.OIL, lambda s: publishers.weekly(s, "oil", first, last), ("oil",)),
+        Query("EIA gas", publishers.GAS, lambda s: publishers.weekly(s, "gas", first, last), ("gas",)),
+        Query("NAR", publishers.NAR, publishers.nar, keys("NAR")),
+        Query("Michigan", publishers.MICHIGAN, publishers.michigan, keys("University of Michigan")),
+        Query("Forex Factory", FF_URL, lambda s: parse_ff(json.loads(s))),
+    ]
+    for year, month in months:
+        jobs.append(Query(f"BLS {year}-{month:02d}", BLS_MONTH.format(year=year, month=month),
+                          parse_bls, keys("BLS"), (year, month)))
+        url = publishers.FED_MONTH.format(year=year, month=date(year, month, 1).strftime("%B").lower())
+        jobs.append(Query(f"Fed {year}-{month:02d}", url,
+                          lambda s, y=year, m=month: publishers.fed_month(s, y, m),
+                          keys("Federal Reserve"), (year, month)))
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(read_source, jobs))
+    # Alternate official spelling. Never follow a redirect to an arbitrary host.
+    ism = next(i for i, job in enumerate(jobs) if job.name == "ISM")
+    if results[ism][0] != "ok":
+        jobs.append(Query("ISM alternate", ISM_CALENDAR + "/", jobs[ism].parse, keys("ISM")))
+        results.append(read_source(jobs[-1]))
+
+    evidence = defaultdict(list)
+    rows, blocked = [], set()
+    annual_state, meeting_dates = results[next(i for i, j in enumerate(jobs) if j.name == "Fed meetings")]
+    for job, (state, events) in zip(jobs, results):
+        for key in job.keys:
+            for y, m in ([job.month] if job.month else months):
+                evidence[key, y, m].append(state)
+        if job.name == "Fed meetings":
+            continue
+        for key, dt, source in events:
+            if key in ("fomc_decision", "fomc_conference"):
+                # Timing must come from the dated event. The annual page alone
+                # cannot establish either an announcement or a conference time.
+                if annual_state == "ok" and dt.astimezone(NY).date() not in meeting_dates:
+                    blocked.add(key)
+                    continue
+            rows.append((key, dt, source))
+    outages = {scope for scope, states in evidence.items() if set(states) == {"outage"}}
+    return Secondary(rows, outages, blocked)
+
+
+WEEKLY = {"jobless", "continuing", "oil", "gas"}
 
 
 def verify_candidates(candidates, secondary, now_kst, days=7):
-    """Publish explicit issuer dates first; never carry over stale dashboard metadata.
-
-    For a covered release family, list the issuer's events in the requested
-    window, independently of dashboard dates. This also handles more than one
-    delayed release of the same kind without guessing which period a vendor meant.
-    For unsupported families, two independent agreeing vendor timestamps remain
-    mandatory. All dates/times are reconstructed from the selected UTC instant.
-    """
-    start = now_kst - timedelta(hours=1)
+    """Issuer schedule wins. Only genuine transport outages allow a single source."""
     end = now_kst + timedelta(days=days)
-    primary_sources = {"kr.investing.com", "forexfactory"}
-    valid = {}
-    observed = {}
+    valid, official, vendors = defaultdict(dict), defaultdict(set), defaultdict(set)
     for event in candidates:
         key = family(event.get("original_event") or event.get("name"))
         dt = aware(event.get("datetime_utc"))
-        primary = event.get("source")
-        if not key or not dt or primary not in primary_sources:
+        if (not key or not dt or event.get("source") not in {"kr.investing.com", "forexfactory"}
+                or event.get("currency") != "USD" or not now_kst <= dt <= end):
             continue
-        observed.setdefault(key, set()).add(dt)
-        kst = dt.astimezone(KST)
-        if (kst.date().isoformat() != event.get("date_kst")
-                or kst.strftime("%H:%M") != event.get("time_kst")
-                or not start <= kst <= end):
-            logger.warning("경제지표 대시보드의 날짜/시각 또는 범위 불일치: %s", key)
+        local = dt.astimezone(KST)
+        if (local.date().isoformat() != event.get("date_kst") or local.strftime("%H:%M") != event.get("time_kst")
+                or dt.second or dt.microsecond or event.get("actual") not in (None, "", "-", "—")):
             continue
-        valid[(key, dt)] = event
+        valid[key][dt] = event
 
-    secondary_set = {(key, dt, source) for key, value, source in secondary
-                     if (dt := aware(value)) is not None and key in DISPLAY_NAMES}
+    for key, value, source in secondary:
+        dt = aware(value)
+        if key not in DISPLAY_NAMES or dt is None:
+            continue
+        if source == OFFICIAL.get(key):
+            # Keep adjacent times for detecting a stale vendor date at a boundary.
+            if now_kst - timedelta(days=6) <= dt <= end + timedelta(days=6):
+                official[key].add(dt)
+        elif source == "Forex Factory" and now_kst <= dt <= end:
+            vendors[key].add(dt)
 
     result = []
-    seen = set()
-
-    def add(key, dt, required, source, status, event=None):
-        marker = (key, dt)
-        if marker in seen or not start <= dt <= end:
-            return
-        seen.add(marker)
+    def add(key, dt, issuer, source, status):
         kst = dt.astimezone(KST)
         result.append({
             "name": DISPLAY_NAMES[key], "family": key, "currency": "USD",
             "date": kst.date().isoformat(), "date_kst": kst.date().isoformat(),
             "time_kst": kst.strftime("%H:%M"), "datetime_utc": dt.isoformat(),
-            "weekday_kst": ("월", "화", "수", "목", "금", "토", "일")[kst.weekday()],
-            "importance": (event or {}).get("importance", 3),
-            "verification_source": required, "verification_status": status,
+            "weekday_kst": "월화수목금토일"[kst.weekday()],
+            "importance": valid[key].get(dt, {}).get("importance", 3),
+            "verification_source": issuer, "verification_status": status,
             "forecast": None, "previous": None, "actual": None,
-            "verified": True, "source": source,
+            "verified": status != "dashboard_outage", "source": source,
         })
 
-    # Issuer schedules stand on their own; no nearest-date substitution, no
-    # inventing missing time, no copying an old vendor estimate.
-    for key, dt, source in sorted(secondary_set):
-        if OFFICIAL.get(key) != source or not start <= dt <= end:
+    for key in sorted(set(valid) | set(official)):
+        if key in getattr(secondary, "blocked", ()):
+            logger.warning("공식기관 자체 일정 불일치: %s", key)
             continue
-        event = valid.get((key, dt))
-        if event:
-            status = "matched"
-            source_label = f"{event['source']} + {source}"
-        elif key in observed:
-            status = "official_override"
-            source_label = f"{source} (공식 일정 우선)"
-            logger.warning("경제지표 일정 충돌/대시보드 누락: %s → %s 공식 %s", key, source, dt.isoformat())
-        else:
-            status = "official_only"
-            source_label = f"{source} (공식 발표 일정)"
-        add(key, dt, source, source_label, status, event)
-
-    for (key, dt), event in valid.items():
-        if key in OFFICIAL:
-            if (key, dt, OFFICIAL[key]) not in secondary_set:
-                logger.info("대시보드 미확인 일정 제외/공식 일정으로 대체: %s", key)
+        dates = {dt for dt in official[key] if now_kst <= dt <= end}
+        ambiguous = (len(dates) > 1 and (key not in WEEKLY or
+                     any(b - a < timedelta(days=4) for a, b in zip(sorted(dates), sorted(dates)[1:]))))
+        if ambiguous:
+            logger.warning("발표 대상 기간을 구분할 수 없는 복수 공식 일정 제외: %s", key)
             continue
+        issuer = OFFICIAL.get(key)
+        if dates:
+            for dt in sorted(dates):
+                event = valid[key].get(dt)
+                if event:
+                    add(key, dt, issuer, f"{event['source']} + {issuer}", "matched")
+                elif valid[key]:
+                    add(key, dt, issuer, f"{issuer} (공식 일정 우선)", "official_override")
+                else:
+                    add(key, dt, issuer, f"{issuer} (공식 발표 일정)", "official_only")
+            continue
+        if len(valid[key]) != 1:
+            continue
+        dt, event = next(iter(valid[key].items()))
         primary = event["source"]
-        if primary == "forexfactory":
-            logger.warning("경제지표 동일 출처 중복 검증 차단: %s", key)
+        local = dt.astimezone(NY)
+        if issuer:
+            if ((key, local.year, local.month) in getattr(secondary, "outages", ())
+                    and not official[key]):
+                logger.warning("%s 공식기관 조회 장애로 대시보드 일정 사용: %s", issuer, key)
+                add(key, dt, primary, f"대시보드({primary}) · {issuer} 조회 장애로 공식 확인 전", "dashboard_outage")
             continue
-        if (key, dt, "Forex Factory") in secondary_set:
-            add(key, dt, "Forex Factory", f"{primary} + Forex Factory", "matched", event)
+        if primary == "kr.investing.com" and vendors[key] == {dt}:
+            add(key, dt, "Forex Factory", f"{primary} + Forex Factory", "matched")
         else:
-            logger.warning("공식 출처 미지원 지표의 독립 공급원 불일치: %s", key)
+            logger.info("독립 검증 불가/불일치, 연결된 공식 일정 없음: %s", key)
 
     result.sort(key=lambda row: (row["datetime_utc"], row["family"]))
-    logger.info("경제지표 검증: 대시보드 후보 %d건 / 채택 %d건 / 공식 우선 %d건 / 공식 단독 %d건",
-                len(candidates), len(result),
-                sum(row["verification_status"] == "official_override" for row in result),
-                sum(row["verification_status"] == "official_only" for row in result))
+    logger.info("경제지표 검증: 후보 %d / 채택 %d / 장애 대체 %d", len(candidates), len(result),
+                sum(row["verification_status"] == "dashboard_outage" for row in result))
     return result

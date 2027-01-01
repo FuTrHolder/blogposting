@@ -6,9 +6,9 @@ fact_reference.py (v2)
 데이터 우선순위
 ==============
 ① 미국 경제지표 / 이벤트
-   1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=7)
+   1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=8)
           date_kst / time_kst / datetime_utc 제공 (KST 기준)
-   필수 2차 검증: BLS / BEA / Federal Reserve / Census Bureau / ISM / 독립 Forex Factory
+   공식 일정을 확인하고, 해당 기관 조회 장애가 명시된 경우만 대시보드 잠정 일정 허용
    공식 발표 일정 우선; 공식 출처 미지원 지표는 독립 공급원 일치 필수 (고정 일정 없음)
 ② 기업 실적 발표
    1순위: Earnings Dashboard (report_date = 미국 현지 날짜, report_time = bmo/amc/"")
@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 NY_TZ = ZoneInfo("America/New_York")
 
-CALENDAR_API_URL = "https://blogposting.pages.dev/api/calendar?days=7"
+CALENDAR_API_URL = "https://blogposting.pages.dev/api/calendar?days=8"
 EARNINGS_DASHBOARD_URL = "https://earnings-dashboard.dmenc-hjw.workers.dev/"
 EARNINGS_CALENDAR_PATH = "api/calendar"
 DEFAULT_HTTP_TIMEOUT = 20
@@ -742,14 +742,19 @@ def build_fact_reference(
     tonight_end = now_kst + timedelta(hours=TONIGHT_WINDOW_HOURS)
 
     # ── 경제지표 ─────────────────────────────────────────────────────────
+    # Eight KST calendar dates cover a rolling seven-day window.
     calendar_events = fetch_macro_calendar(now_kst)
     secondary_events = fetch_secondary(now_kst, days=7)
     verified_events = verify_candidates(calendar_events, secondary_events, now_kst, days=7)
     macro_upcoming = _build_macro_from_calendar(verified_events, today=today, window_days=min(window_days, 7))
-    macro_source = "공식 발표기관 일정 우선 + 대시보드/독립 공급원 대조"
+    macro_source = "공식 일정 우선, 장애 시 대시보드 잠정 일정, 미연결 지표는 독립 공급원 대조"
 
     # ── 기업 실적 ─────────────────────────────────────────────────────────
-    earnings_raw, earnings_source = _get_earnings_reference(alpha_vantage_key, today)
+    try:
+        earnings_raw, earnings_source = _get_earnings_reference(alpha_vantage_key, today)
+    except Exception as exc:
+        logger.warning("실적 조회 실패, 경제지표 일정은 유지: %s", type(exc).__name__)
+        earnings_raw, earnings_source = {}, "unavailable"
 
     earnings_lookup = {}
     earnings_lines = []
@@ -817,10 +822,11 @@ def build_fact_reference(
         "",
     ]
 
-    if macro_upcoming:
+    confirmed = [row for row in macro_upcoming if row["verified"]]
+    if confirmed:
         lines.append("[공식 또는 교차 확인된 미국 경제지표 — KST 및 ET, 분석 참고 전용]")
 
-        for indicator in macro_upcoming:
+        for indicator in confirmed:
             for d in indicator.get("dates", []):
                 parsed = _parse_iso(d)
                 if parsed is None:
@@ -869,6 +875,8 @@ def build_fact_reference(
     else:
         lines.append("[향후 주요 경제지표/이벤트] 공식 또는 독립 교차 확인된 항목 없음. 일정 추정·언급 금지. 코드가 확인 상태를 삽입합니다.")
 
+    if any(row.get("verification_status") == "dashboard_outage" for row in macro_upcoming):
+        lines.append("공식기관 장애로 대체된 일정은 코드가 출처와 함께 잠정 표시합니다. AI가 서술하지 마세요.")
     lines.append("")
 
     if earnings_lines:

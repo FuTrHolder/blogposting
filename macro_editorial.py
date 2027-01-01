@@ -83,41 +83,53 @@ def append_verified_schedule(post, fact_lookup, mode):
     """Insert verified-only schedule before the existing disclaimer."""
     now = aware(fact_lookup.get("now_kst"))
     tonight_end = aware(fact_lookup.get("tonight_end"))
-    rows = []
+    rows = {}
     for event in fact_lookup.get("macro", []):
-        if event.get("verified") is not True or event.get("family") not in DISPLAY_NAMES:
+        key = event.get("family")
+        fallback = event.get("verification_status") == "dashboard_outage"
+        if key not in DISPLAY_NAMES or (event.get("verified") is not True and not fallback):
             continue
         for stamp in (event.get("datetimes_utc") or {}).values():
             dt = aware(stamp)
-            if not now or not dt or not now - timedelta(hours=1) <= dt <= now + timedelta(days=7):
+            if not now or not dt or not now <= dt <= now + timedelta(days=7):
                 continue
-            if mode == "evening" and (not tonight_end or dt > tonight_end):
+            source = str(event.get("source", ""))
+            if fallback and (event.get("verification_source") not in ("kr.investing.com", "forexfactory")
+                             or "공식 확인 전" not in source):
                 continue
-            # A release which already occurred should not be labelled upcoming.
-            if dt < now:
-                continue
-            rows.append((dt, event["family"], str(event.get("source", ""))))
-    rows = sorted(set(rows))
-    title = "오늘 밤 확인된 경제지표 일정" if mode == "evening" else "향후 7일 확인된 경제지표 일정"
-    section = f"<h2>{title}</h2>\n"
-    if rows:
-        section += "<ul>\n"
-        for dt, key, source in rows:
+            if (dt, key) not in rows or not fallback:
+                rows[dt, key] = (source, fallback)
+
+    def section(title, items):
+        lines = [f"<h2>{title}</h2>"]
+        if not items:
+            lines.append("<p>이 시간대에 표시할 발표 일정이 확인되지 않아 구체적인 일정을 표시하지 않습니다.</p>")
+            return lines
+        lines.append("<ul>")
+        for dt, key in items:
+            source, fallback = rows[dt, key]
             kst, et = dt.astimezone(KST), dt.astimezone(NY)
-            section += (
-                f"<li><strong>{escape(DISPLAY_NAMES[key])}</strong>: "
-                f"{kst:%Y-%m-%d %H:%M} KST (미국 {et:%Y-%m-%d %H:%M} {et.tzname()}) "
-                f"— {escape(source)} 확인</li>\n"
-            )
-        section += "</ul>\n"
-        section += "<p>공식 발표기관의 확인된 일정을 우선 표시하고, 공식 출처 미지원 지표는 서로 독립된 일정 공급원이 일치할 때만 표시했습니다. 일정은 변경될 수 있습니다.</p>"
+            label = "잠정 · " if fallback else ""
+            lines.append(f"<li><strong>{label}{escape(DISPLAY_NAMES[key])}</strong>: "
+                         f"{kst:%Y-%m-%d %H:%M} KST (미국 {et:%Y-%m-%d %H:%M} {et.tzname()}) "
+                         f"— {escape(source)}</li>")
+        lines.append("</ul>")
+        return lines
+
+    upcoming = sorted(rows)
+    if mode == "evening" and now and tonight_end:
+        current = [row for row in upcoming if row[0] <= tonight_end]
+        later = [row for row in upcoming if row[0] > tonight_end]
+        lines = section(f"오늘 밤 경제지표 일정 ({now.astimezone(KST):%m/%d %H:%M}~"
+                        f"{tonight_end.astimezone(KST):%m/%d %H:%M} KST)", current)
+        if later:
+            lines += section("이후 예정된 경제지표 (작성 시점부터 7일 이내)", later)
     else:
-        section += "<p>공식 또는 독립 교차 확인 기준을 충족하는 발표 일정이 확인되지 않아 구체적인 일정을 표시하지 않습니다.</p>"
-    result = dict(post)
-    content = str(result.get("content", ""))
-    # Insert before the terminal disclaimer; never alter the summary paragraph.
+        lines = section("향후 7일 경제지표 일정", upcoming)
+    if rows:
+        lines.append("<p>발표 일정은 변경될 수 있습니다.</p>")
+    content = str(post.get("content", ""))
     idx = content.lower().rfind("<blockquote")
     if idx < 0:
         idx = len(content)
-    result["content"] = content[:idx] + "\n" + section + "\n" + content[idx:]
-    return result
+    return {**post, "content": content[:idx] + "\n" + "\n".join(lines) + "\n" + content[idx:]}

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, Mock
 
 from macro_calendar import (
-    NY, KST, aware, family, parse_bls, parse_bea, parse_fed,
+    NY, KST, aware, family, parse_bls, parse_bea, fed_meeting_dates,
     parse_ff, parse_census, parse_ism, parse_bls_ics, verify_candidates,
 )
 from macro_editorial import schedule_claims, append_verified_schedule
@@ -84,10 +84,7 @@ END:VCALENDAR"""
 <div class="row fomc-meeting"><div class="fomc-meeting__month">October</div><div class="fomc-meeting__date">26-27</div>Monetary Policy Strategy Meeting</div>
 <div class="row fomc-meeting"><div class="fomc-meeting__month">November</div><div class="fomc-meeting__date">16-17*</div></div>
 </div>"""
-        self.assertEqual(parse_fed(html, {2027}), [
-            ("fomc_decision", et(2027, 11, 17, 14), "Federal Reserve"),
-            ("fomc_conference", et(2027, 11, 17, 14, 30), "Federal Reserve"),
-        ])
+        self.assertEqual(fed_meeting_dates(html, {2027}), [et(2027, 11, 17, 0).date()])
 
     def test_calendar_conflict_and_same_source_do_not_publish(self):
         good = candidate("비농업 고용지수", self.nfp)

@@ -15,6 +15,7 @@ on:
       - "macro_calendar.py"
       - "macro_editorial.py"
       - "market_calendar.py"
+      - "issuer_schedules.py"
       - "marketing/**"
       - "tests/**"
 
