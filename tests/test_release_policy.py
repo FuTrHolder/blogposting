@@ -159,7 +159,7 @@ class ReleasePolicy(unittest.TestCase):
             for source, age, expect in [("forexfactory", 15, True), ("forexfactory", 16, False),
                                         ("kr.investing.com", -3, False), ("estimated", 0, False)]:
                 get.return_value.json.return_value = dict(source=source,
-                    fetched_at=(self.now-timedelta(minutes=age)).isoformat(), events=[dict(self.cpi,event="CPI")])
+                    fetched_at=(self.now-timedelta(minutes=age)).isoformat(), events=[dict(self.cpi,event="CPI",source=source)])
                 dashboard = fetch_macro_calendar(self.now)
                 self.assertEqual(bool(verify_candidates(dashboard,self.down,self.now)),expect)
 
