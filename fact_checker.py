@@ -220,7 +220,10 @@ def check_facts(post: dict, fact_lookup: dict) -> list[dict]:
         if not text:
             continue
         violations += _check_earnings(text, fact_lookup.get("earnings", {}), ref_year, source=field)
-        violations += _check_macro(text, fact_lookup.get("macro", []), ref_year, source=field, today=today)
+        # Managed macro schedules are rendered by code after validating all generated
+        # prose. Do not let legacy nearest-date replacement change unrelated dates.
+        if not fact_lookup.get("macro_guard"):
+            violations += _check_macro(text, fact_lookup.get("macro", []), ref_year, source=field, today=today)
     return violations
 
 
@@ -383,3 +386,4 @@ def build_correction_prompt_note(remaining_violations: list[dict]) -> str:
             )
     lines.append("위 문제를 모두 수정한 전체 글을 동일한 JSON 형식으로 다시 작성하세요.")
     return "\n".join(lines)
+

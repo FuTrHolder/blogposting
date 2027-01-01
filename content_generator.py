@@ -20,6 +20,7 @@ import logging
 import re
 
 from gemini_client import call_gemini_text, models_from_env
+from macro_editorial import INSTRUCTION as MACRO_INSTRUCTION, schedule_claims, append_verified_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -197,8 +198,8 @@ _SUMMARY_RULE = """
    인사말·도입 멘트로 시작하지 않습니다.
 ② 80~140자 이내, 문장 2개 이내로 작성합니다.
 ③ morning: 확인된 정규장 등락률(최대 2개) + 시장을 움직인 핵심 이슈 1개.
-   evening: 확인된 경우에만 프리마켓/선물 방향 + 오늘 밤 가장 중요한 발표 일정 1개
-   (제공된 사실 데이터에 있는 항목만, D+0 규칙 준수).
+   evening: 확인된 경우에만 프리마켓/선물 방향 + 중요한 시장 이슈.
+   경제지표 발표 일정은 코드가 별도 삽입하므로 요약에서 일정 문구를 작성하지 않습니다.
 ④ 지수·ETF·선물의 가격, 등락률과 방향은 해당 세션의 사용 가능 시세만 근거로 합니다.
    누락된 시세를 뉴스나 다른 세션에서 보충하지 않습니다. 시세가 없는 항목은 제목과 본문에서 생략합니다.
    종가는 미국 현지 거래일을, 장중 시세는 관측 시각을 명시합니다. ETF 등락률을 지수 등락률로 쓰지 않습니다.
@@ -298,7 +299,7 @@ SYSTEM_EVENING = (
 
 1. 확인된 미국 정규장 마감 결과 (종가 미확인 시 생략)
 2. 전일 애프터마켓 이후 현재 프리장까지의 주요 이슈
-3. 오늘 밤 발표 예정인 경제지표 및 기업 실적
+3. 확인된 기업 실적과 거시경제적 의미 (경제지표 발표 일정은 코드가 별도 삽입)
 4. 시세가 제공된 프리마켓/선물 동향만 작성
 5. 오늘 밤 강세·약세 시나리오
 6. 마무리
@@ -479,7 +480,7 @@ def _build_evening_prompt(
         "작성 흐름:\n"
         "1) 종가가 확인된 경우에만 미국 정규장 마감 리뷰\n"
         "2) 애프터마켓 이후 현재 프리장까지 주요 이슈\n"
-        "3) 오늘 밤 발표 예정 경제지표·기업실적\n"
+        "3) 확인된 기업실적과 거시경제적 의미 (경제지표 발표 일정은 코드가 별도 삽입)\n"
         "4) 시세가 제공된 프리마켓/선물 동향만 작성\n"
         "5) 오늘 밤 강세·약세 시나리오\n\n"
         "D+0이 아닌 항목은 오늘 밤 발표 예정이라고 "
@@ -558,6 +559,10 @@ class ContentGenerator:
                 fact_reference_block,
             )
 
+        macro_guard = bool(fact_lookup and fact_lookup.get("macro_guard"))
+        if macro_guard:
+            system += "\n" + MACRO_INSTRUCTION
+
         logger.info(f"Gemini API 호출 중 (모드: {mode})...")
 
         max_json_retries = 2
@@ -619,6 +624,13 @@ class ContentGenerator:
                     paragraph = f"<p><strong>시세 기준일 안내</strong> {escape(notice)}</p>"
                     first, closing, rest = post["content"].partition("</p>")
                     post["content"] = first + closing + paragraph + rest if closing else paragraph + first
+                if macro_guard:
+                    claims = schedule_claims(post)
+                    if claims:
+                        logger.warning("AI 경제지표 일정 문구 검출 (%d건) — 원고 재생성", len(claims))
+                        prompt += "\n" + MACRO_INSTRUCTION
+                        raise ValueError("AI가 별도 검증 일정표 외에 경제지표 발표 시점을 서술함")
+                    post = append_verified_schedule(post, fact_lookup, mode)
                 post = self._prepend_toc(post)
 
                 return post
@@ -1256,3 +1268,4 @@ class ContentGenerator:
                 f"{stage}이 문장 중간에서 종료된 것으로 판단됩니다. "
                 f"마지막 표현: '{last_word}'"
             )
+

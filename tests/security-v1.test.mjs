@@ -101,11 +101,28 @@ test("calendar rejects invalid, reversed and oversized periods without any exter
 test("calendar public normal date and canonical cache key",async t=>{
   const keys=[];
   const old = globalThis.caches;
-  globalThis.caches = {default:{match:async key=>{keys.push(key.url);return new Response(JSON.stringify({events:[]}));}}};
+  globalThis.caches = {default:{match:async key=>{keys.push(key.url);return new Response(JSON.stringify({source:"kr.investing.com",events:[]}));}}};
   t.after(()=>{ if (old === undefined) delete globalThis.caches; else globalThis.caches = old; });
   for(const query of ["from=2026-12-01&days=31&ignored=1","to=2026-12-31&from=2026-12-01"])
     assert.equal((await calendar({request:new Request(base+"/api/calendar?"+query)})).status,200);
   assert.equal(keys[0],keys[1]);
+});
+test("calendar refuses legacy synthetic cache and never invents dates on provider outage", async t => {
+  const oldFetch = globalThis.fetch;
+  const oldCaches = globalThis.caches;
+  globalThis.fetch = async () => new Response("unavailable", {status: 503});
+  globalThis.caches = {default: {match: async () => new Response(JSON.stringify({
+    source: "fallback-schedule", events: [{event:"invented"}]
+  }))}};
+  t.after(() => {
+    globalThis.fetch = oldFetch;
+    if (oldCaches === undefined) delete globalThis.caches; else globalThis.caches = oldCaches;
+  });
+  const res = await calendar({request: new Request(base+"/api/calendar?days=7")});
+  assert.equal(res.status, 503);
+  const data = await res.json();
+  assert.equal(data.source, "unavailable");
+  assert.deepEqual(data.events, []);
 });
 test("ingest rejects invalid auth and malformed content but preserves standard client payload",async()=>{
   const path="/api/ingest/content";
@@ -141,3 +158,4 @@ test("browser-side URL validation protects older saved records too",()=>{
   assert.equal(ctx.safePublished("https://unapproved.invalid/"),"");
   assert.equal(ctx.safePublished("https://www.youtube.com/shorts/example"),"https://www.youtube.com/shorts/example");
 });
+

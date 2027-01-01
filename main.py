@@ -616,11 +616,15 @@ def main():
 
         logger.warning(
             f"  → 사실 기준표 구성 실패 "
-            f"(팩트체크 없이 계속 진행): {e}"
+            f"(경제지표 일정 제외 후 계속 진행): {e}"
         )
 
-        fact_reference_block = ""
-        fact_lookup = {}
+        fact_reference_block = "경제지표 일정을 이중 확인하지 못했습니다. 일정 추정이나 언급 금지."
+        fact_lookup = {
+            "macro_guard": True, "macro": [], "earnings": {},
+            "reference_date": now_kst.date().isoformat(),
+            "now_kst": now_kst.isoformat(),
+        }
 
     _progress(2, "사실 기준표 구성 완료")
 
@@ -871,3 +875,4 @@ if __name__ == "__main__":
             exc,
         )
         raise
+
