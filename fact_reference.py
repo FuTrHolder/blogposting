@@ -6,9 +6,10 @@ fact_reference.py (v2)
 데이터 우선순위
 ==============
 ① 미국 경제지표 / 이벤트
-   1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=7)
+   1순위: Cloudflare Calendar API (https://blogposting.pages.dev/api/calendar?days=8)
           date_kst / time_kst / datetime_utc 제공 (KST 기준)
-   2순위: 코드에 포함된 공식/고정 경제지표 일정 (FOMC, 고용보고서, CPI, PPI, ECI)
+   공식 일정을 확인하고, 공식 조회 장애·일부 접근 제한 시 대시보드 잠정 일정 허용
+   공식 발표 일정 우선; 인베스팅닷컴 단독 일정은 잠정 표시 (고정 일정 없음)
 ② 기업 실적 발표
    1순위: Earnings Dashboard (report_date = 미국 현지 날짜, report_time = bmo/amc/"")
    2순위: Alpha Vantage EARNINGS_CALENDAR
@@ -38,6 +39,9 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from macro_calendar import PROVISIONAL, aware, fetch_secondary, verify_candidates
+from market_calendar import MarketCalendarUnavailable
+
 logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -47,79 +51,13 @@ logger = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 NY_TZ = ZoneInfo("America/New_York")
 
-CALENDAR_API_URL = "https://blogposting.pages.dev/api/calendar?days=7"
+CALENDAR_API_URL = "https://blogposting.pages.dev/api/calendar?days=8"
 EARNINGS_DASHBOARD_URL = "https://earnings-dashboard.dmenc-hjw.workers.dev/"
 EARNINGS_CALENDAR_PATH = "api/calendar"
 DEFAULT_HTTP_TIMEOUT = 20
 
 # '오늘 밤'으로 인정하는 창: 작성 시각 ~ +10시간 (21:00 KST 포스트 → 익일 07:00 KST까지)
 TONIGHT_WINDOW_HOURS = 10
-
-_LAST_VERIFIED = "2026-07-22"
-
-# ─────────────────────────────────────────────────────────────────────────────
-# ① 공식/고정 경제지표 일정 (Calendar API 실패 시 fallback)
-#    ※ 아래 날짜는 '미국 현지 날짜' 기준입니다 (FOMC 성명 = 14:00 ET → KST 익일 새벽).
-# ─────────────────────────────────────────────────────────────────────────────
-
-FOMC_2026 = [
-    {"start": "2026-01-27", "statement_date": "2026-01-28", "label": "1월 FOMC"},
-    {"start": "2026-03-17", "statement_date": "2026-03-18", "label": "3월 FOMC"},
-    {"start": "2026-04-28", "statement_date": "2026-04-29", "label": "4월 FOMC"},
-    {"start": "2026-06-16", "statement_date": "2026-06-17", "label": "6월 FOMC"},
-    {"start": "2026-07-28", "statement_date": "2026-07-29", "label": "7월 FOMC"},
-    {"start": "2026-09-15", "statement_date": "2026-09-16", "label": "9월 FOMC"},
-    {"start": "2026-10-27", "statement_date": "2026-10-28", "label": "10월 FOMC"},
-    {"start": "2026-12-08", "statement_date": "2026-12-09", "label": "12월 FOMC"},
-]
-
-EMPLOYMENT_SITUATION_2026 = [
-    "2026-01-09", "2026-02-06", "2026-03-06", "2026-04-03", "2026-05-08", "2026-06-05",
-    "2026-07-02", "2026-08-07", "2026-09-04", "2026-10-02", "2026-11-06", "2026-12-04",
-]
-
-CPI_2026 = [
-    "2026-01-13", "2026-02-11", "2026-03-11", "2026-04-10", "2026-05-12", "2026-06-10",
-    "2026-07-14", "2026-08-12", "2026-09-11", "2026-10-14", "2026-11-10", "2026-12-10",
-]
-
-PPI_2026 = [
-    "2026-01-14", "2026-02-12", "2026-03-12", "2026-04-14", "2026-05-13", "2026-06-11",
-    "2026-07-15", "2026-08-13", "2026-09-10", "2026-10-15", "2026-11-13", "2026-12-15",
-]
-
-ECI_2026 = ["2026-01-30", "2026-04-30", "2026-07-31", "2026-10-30"]
-
-FALLBACK_MACRO_INDICATORS = [
-    {
-        "name": "FOMC 회의(금리 결정)",
-        "keywords": ["FOMC", "연준 회의", "금리 결정", "연방공개시장위원회"],
-        "dates": [item["statement_date"] for item in FOMC_2026],
-    },
-    {
-        "name": "고용보고서(비농업고용지표)",
-        "keywords": ["고용보고서", "비농업고용", "비농업 고용", "실업률 발표", "고용지표"],
-        "dates": EMPLOYMENT_SITUATION_2026,
-    },
-    {
-        "name": "CPI(소비자물가지수)",
-        "keywords": ["CPI", "소비자물가지수", "소비자물가"],
-        "dates": CPI_2026,
-    },
-    {
-        "name": "PPI(생산자물가지수)",
-        "keywords": ["PPI", "생산자물가지수", "생산자물가"],
-        "dates": PPI_2026,
-    },
-    {
-        "name": "고용비용지수",
-        "keywords": ["고용비용지수", "ECI"],
-        "dates": ECI_2026,
-    },
-]
-
-# 기존 코드와의 호환성을 위해 공개 이름으로 유지합니다.
-MACRO_INDICATORS = FALLBACK_MACRO_INDICATORS
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ② 기업 워치리스트
@@ -391,40 +329,35 @@ def timezone_reference_text(now_kst: datetime) -> str:
         f"- 작성 시각 {now_kst.strftime('%Y-%m-%d %H:%M')} KST = 뉴욕 {ny_now.strftime('%Y-%m-%d %H:%M')} {abbr}",
         f"- 뉴욕 기준 오늘 날짜: {day.isoformat()} (한국 날짜와 다를 수 있음)",
         f"- 미국 프리마켓 04:00~09:30 ET = KST {clock(4, 0)}~{clock(9, 30)}",
-        f"- 미국 정규장 09:30~16:00 ET = KST {clock(9, 30)}~{clock(16, 0)}",
+        f"- 미국 통상 정규장(휴장·조기폐장 제외) 09:30~16:00 ET = KST {clock(9, 30)}~{clock(16, 0)}",
         f"- 미국 애프터마켓 16:00~20:00 ET = KST {clock(16, 0)}~{clock(20, 0)}",
         f"- '오늘 밤'이라고 쓸 수 있는 일정: KST {now_kst.strftime('%m/%d %H:%M')} ~ "
         f"{end_kst.strftime('%m/%d %H:%M')} 사이에 발생하는 것 (익일 새벽 지표 포함)",
         "- 기업 실적 report_date는 '미국 현지 날짜'입니다. 장 마감 후(amc) 발표는 한국 날짜로 "
-        "다음 날 새벽입니다.",
+        "다음 날 새벽일 수 있습니다. 실제 거래소 마감 시각을 우선합니다.",
         "────────────────────────────────────────",
     ]
     return "\n".join(lines)
 
 
-def _earnings_timing(report_day: date, report_time: str) -> dict:
-    """
-    실적 발표의 KST 환산 정보를 계산합니다 (추정이 아니라 시장 개장/마감 시각 기준).
-      amc → 정규장 마감 16:00 ET 이후 / bmo → 정규장 개장 09:30 ET 이전 / 미정 → 환산 없음
-    accepted_dates: 원고에 '정상'으로 인정할 날짜(미국 현지 날짜 + KST 환산 날짜).
-    """
+def _earnings_timing(report_day: date, report_time: str, market_calendar=None) -> dict:
+    """Use verified session hours, not assumed normal hours on holidays."""
     us = report_day.isoformat()
     rt = (report_time or "").strip().lower()
-
-    if rt == "amc":
-        dt = datetime(report_day.year, report_day.month, report_day.day, 16, 0, tzinfo=NY_TZ).astimezone(KST)
-        label = (f"한국시간 {dt.month}월 {dt.day}일 {dt.strftime('%H:%M')} 이후 "
-                 f"(미국 정규장 마감 16:00 ET 기준)")
-        return {"event_kst": dt.isoformat(), "kst_label": label,
-                "accepted_dates": sorted({us, dt.date().isoformat()})}
-
-    if rt == "bmo":
-        dt = datetime(report_day.year, report_day.month, report_day.day, 9, 30, tzinfo=NY_TZ).astimezone(KST)
-        label = (f"한국시간 {dt.month}월 {dt.day}일 {dt.strftime('%H:%M')} 이전 "
-                 f"(미국 정규장 개장 09:30 ET 이전)")
-        return {"event_kst": dt.isoformat(), "kst_label": label,
-                "accepted_dates": sorted({us, dt.date().isoformat()})}
-
+    if rt in {"amc", "bmo"}:
+        try:
+            session = market_calendar.session(report_day) if market_calendar else None
+        except MarketCalendarUnavailable:
+            session = None
+        if session and session.close:
+            boundary = session.close if rt == "amc" else session.open
+            dt = boundary.astimezone(KST)
+            direction = "이후" if rt == "amc" else "이전"
+            kind = "마감" if rt == "amc" else "개장"
+            return {"event_kst": dt.isoformat(),
+                    "kst_label": f"한국시간 {dt.month}월 {dt.day}일 {dt:%H:%M} {direction} (미국 정규장 {kind} {boundary:%H:%M} ET 기준)",
+                    "accepted_dates": sorted({us, dt.date().isoformat()})}
+        return {"event_kst": None, "kst_label": "", "accepted_dates": [us]}
     return {"event_kst": None, "kst_label": "",
             "accepted_dates": sorted({us, (report_day + timedelta(days=1)).isoformat()})}
 
@@ -433,17 +366,19 @@ def _earnings_timing(report_day: date, report_time: str) -> dict:
 # ③ Cloudflare Calendar API
 # ─────────────────────────────────────────────────────────────────────────────
 
-def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
+def fetch_macro_calendar(now_kst: datetime, timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
     """
     Cloudflare Calendar API에서 향후 7일 USD 경제지표/이벤트를 가져옵니다.
-    date_kst / time_kst는 이미 한국시간이므로 UTC 값으로 다시 계산하지 않습니다.
+    실제 공급자와 조회 시각을 확인하고 추정 fallback 또는 오래된 응답을 거부합니다.
     실패 시 예외를 던지지 않고 빈 list를 반환합니다.
     """
     try:
         response = requests.get(
             CALENDAR_API_URL,
             timeout=timeout,
+            allow_redirects=False,
             headers={
+                "Cache-Control": "no-cache",
                 "Accept": "application/json",
                 "User-Agent": "Mozilla/5.0 (compatible; blogposting-fact-reference/1.0)",
             },
@@ -453,6 +388,13 @@ def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
 
         if not isinstance(payload, dict):
             logger.warning("경제지표 Calendar API 응답이 객체가 아님")
+            return []
+
+        source = payload.get("source")
+        fetched_at = aware(payload.get("fetched_at"))
+        if (source not in ("kr.investing.com", "forexfactory") or not fetched_at
+                or not -timedelta(minutes=2) <= now_kst - fetched_at <= timedelta(minutes=15)):
+            logger.warning("경제지표 대시보드 응답 출처/신선도 검증 실패")
             return []
 
         raw_events = payload.get("events")
@@ -467,6 +409,9 @@ def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
             currency = str(event.get("currency") or "").strip().upper()
             if currency != "USD":
                 continue
+            if (event.get("source", source) != source or
+                    re.search("cancel|postpon|tentative|TBD|delay|취소|연기|미정", str(event.get("status", "")), re.I)):
+                continue
             parsed_date = _parse_iso(str(event.get("date_kst") or "").strip())
             if parsed_date is None:
                 continue
@@ -476,6 +421,7 @@ def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
 
             normalized.append({
                 "name": event_name,
+                "original_event": str(event.get("original_event") or event_name),
                 "keywords": [event_name],
                 "date": parsed_date.isoformat(),
                 "time_kst": str(event.get("time_kst") or "").strip(),
@@ -487,7 +433,7 @@ def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
                 "forecast": event.get("forecast"),
                 "previous": event.get("previous"),
                 "datetime_utc": event.get("datetime_utc"),
-                "source": "Cloudflare Calendar API",
+                "source": source,
             })
 
         deduplicated, seen = [], set()
@@ -503,7 +449,7 @@ def fetch_macro_calendar(timeout: int = DEFAULT_HTTP_TIMEOUT) -> list[dict]:
         return deduplicated
 
     except Exception as exc:
-        logger.warning("Cloudflare 경제지표 API 조회 실패 (기존 경제지표 fallback 사용): %s", exc)
+        logger.warning("Cloudflare 경제지표 API 조회 실패 (일정 제외): %s", exc)
         return []
 
 
@@ -551,29 +497,10 @@ def _build_macro_from_calendar(events: list[dict], today: date, window_days: int
             "previous": event.get("previous"),
             "actual": event.get("actual"),
             "source": event.get("source"),
-        })
-    return result
-
-
-def _build_macro_from_fallback(today: date, window_days: int) -> list[dict]:
-    """Calendar API 실패 시 고정 일정을 사용합니다 (미국 현지 날짜 → 익일 KST도 정상 인정)."""
-    result = []
-    for indicator in FALLBACK_MACRO_INDICATORS:
-        upcoming_dates = _upcoming(indicator["dates"], today, window_days)
-        if not upcoming_dates:
-            continue
-        accepted = set(upcoming_dates)
-        for d in upcoming_dates:
-            accepted.add((_parse_iso(d) + timedelta(days=1)).isoformat())
-        result.append({
-            "name": indicator["name"],
-            "keywords": indicator["keywords"],
-            "dates": upcoming_dates,
-            "accepted_dates": sorted(accepted),
-            "datetimes_utc": {},
-            "et_dates": list(upcoming_dates),
-            "date_only": True,
-            "source": "hardcoded fallback",
+            "verified": event.get("verified") is True,
+            "family": event.get("family"),
+            "verification_source": event.get("verification_source"),
+            "verification_status": event.get("verification_status"),
         })
     return result
 
@@ -799,6 +726,7 @@ def build_fact_reference(
     alpha_vantage_key: str,
     now_kst: datetime,
     window_days: int = 45,
+    market_calendar=None,
 ) -> tuple[str, dict]:
     """
     프롬프트에 주입할 Fact Reference와 fact_checker.py용 lookup을 반환합니다.
@@ -817,16 +745,19 @@ def build_fact_reference(
     tonight_end = now_kst + timedelta(hours=TONIGHT_WINDOW_HOURS)
 
     # ── 경제지표 ─────────────────────────────────────────────────────────
-    calendar_events = fetch_macro_calendar()
-    if calendar_events:
-        macro_upcoming = _build_macro_from_calendar(calendar_events, today=today, window_days=window_days)
-        macro_source = "Cloudflare Calendar API"
-    else:
-        macro_upcoming = _build_macro_from_fallback(today=today, window_days=window_days)
-        macro_source = "hardcoded fallback"
+    # Eight KST calendar dates cover a rolling seven-day window.
+    calendar_events = fetch_macro_calendar(now_kst)
+    secondary_events = fetch_secondary(now_kst, days=7)
+    verified_events = verify_candidates(calendar_events, secondary_events, now_kst, days=7)
+    macro_upcoming = _build_macro_from_calendar(verified_events, today=today, window_days=min(window_days, 7))
+    macro_source = "공식 일정 우선, 독립 공급원 대조 및 대시보드 잠정 일정 구분"
 
     # ── 기업 실적 ─────────────────────────────────────────────────────────
-    earnings_raw, earnings_source = _get_earnings_reference(alpha_vantage_key, today)
+    try:
+        earnings_raw, earnings_source = _get_earnings_reference(alpha_vantage_key, today)
+    except Exception as exc:
+        logger.warning("실적 조회 실패, 경제지표 일정은 유지: %s", type(exc).__name__)
+        earnings_raw, earnings_source = {}, "unavailable"
 
     earnings_lookup = {}
     earnings_lines = []
@@ -843,7 +774,10 @@ def build_fact_reference(
         delta_ny = (parsed - ny_today).days      # report_date는 미국 현지 날짜 → 뉴욕 날짜 기준
         report_time = str(info.get("report_time") or "").strip().lower()
         report_time_label = info.get("report_time_label") or _format_report_time(report_time)
-        timing = _earnings_timing(parsed, report_time)
+        timing = _earnings_timing(parsed, report_time, market_calendar)
+        if report_time in {"bmo", "amc"} and not timing["event_kst"]:
+            report_time = ""
+            report_time_label = "거래소 개장·마감 미확인 또는 휴장 / 정확한 발표 시각 미확인"
 
         earnings_lookup[symbol] = {
             "date": parsed.isoformat(),
@@ -866,7 +800,7 @@ def build_fact_reference(
 
         if -3 <= delta_ny <= 120:
             line = f"  - {aliases[0]}({symbol}): {parsed.isoformat()}(미국 현지일, D{delta_ny:+d})"
-            if report_time:
+            if report_time_label:
                 line += f" / {report_time_label}"
             if info.get("fiscal_quarter"):
                 line += f" / {info['fiscal_quarter']}"
@@ -891,13 +825,11 @@ def build_fact_reference(
         "",
     ]
 
-    if macro_upcoming:
-        if macro_source == "Cloudflare Calendar API":
-            lines.append("[향후 주요 미국 경제지표/이벤트 — 한국시간(KST) 기준, 미국 ET 병기]")
-        else:
-            lines.append("[향후 주요 미국 경제지표/이벤트 — 기존 fallback 일정 (날짜는 미국 현지일 기준)]")
+    confirmed = [row for row in macro_upcoming if row["verified"]]
+    if confirmed:
+        lines.append("[공식 또는 교차 확인된 미국 경제지표 — KST 및 ET, 분석 참고 전용]")
 
-        for indicator in macro_upcoming:
+        for indicator in confirmed:
             for d in indicator.get("dates", []):
                 parsed = _parse_iso(d)
                 if parsed is None:
@@ -934,17 +866,20 @@ def build_fact_reference(
                         details.append(f"이전 {previous}")
                     line += " / " + ", ".join(details)
 
+                line += f" / 검증 출처: {indicator.get('verification_source')}"
                 lines.append(line)
 
         lines += [
-            "  ※ D+0은 포스팅 작성일(KST 기준 오늘)입니다. '[오늘 밤 창 내]' 표시가 있는 항목만 '오늘 밤 발표'라고 쓸 수 있습니다.",
-            "  ※ 경제지표의 날짜와 시간은 API의 date_kst/time_kst 값을 그대로 사용합니다.",
+            "  ※ D+0과 [오늘 밤 창 내] 표시는 내부 검증용입니다. AI는 발표시점을 직접 서술하지 않습니다.",
+            "  ※ 날짜 및 시각은 공식 발표기관의 최신 일정 우선이며, 공식 경로 전체 접근 거부 또는 미지원 항목은 독립 공급원 일치 값만 사용합니다.",
             "  ※ datetime_utc를 이용해 한국시간을 다시 계산하지 마세요.",
-            "  ※ 목록에 없는 경제지표의 정확한 발표일/시간을 추정하지 마세요.",
+            "  ※ 경제지표 발표 일정은 발행 직전 코드가 별도 표로 삽입합니다. 제목/본문에 직접 날짜·시간·상대적 발표시점 또는 발표 예정 문장을 쓰지 마세요. 뉴스의 추정 일정을 인용하지 마세요.",
         ]
     else:
-        lines.append("[향후 주요 경제지표/이벤트] 확인된 항목 없음")
+        lines.append("[향후 주요 경제지표/이벤트] 공식 또는 독립 교차 확인된 항목 없음. 일정 추정·언급 금지. 코드가 확인 상태를 삽입합니다.")
 
+    if any(row.get("verification_status") in PROVISIONAL for row in macro_upcoming):
+        lines.append("공식 미확인 단일 출처 일정은 코드가 출처와 함께 잠정 표시합니다. AI가 서술하지 마세요.")
     lines.append("")
 
     if earnings_lines:
@@ -970,13 +905,14 @@ def build_fact_reference(
         f"  - 경제지표: {macro_source}",
         f"  - 기업 실적: {earnings_source}",
         f"  - 기준일: {today.isoformat()} KST (뉴욕 {ny_today.isoformat()})",
-        "  - API 실패 시 기존 fallback 로직으로 계속 진행",
+        "  - 공식 발표 일정 채택; 공식 출처 미지원·교차 확인 실패 항목 생략 (고정 일정/추정 없음)",
         "────────────────────────────────────────",
     ]
 
     fact_lookup = {
         "earnings": earnings_lookup,
         "macro": macro_upcoming,
+        "macro_guard": True,
         "reference_date": today.isoformat(),
         "macro_source": macro_source,
         "earnings_source": earnings_source,
@@ -986,3 +922,4 @@ def build_fact_reference(
     }
 
     return "\n".join(lines), fact_lookup
+

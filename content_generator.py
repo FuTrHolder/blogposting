@@ -20,6 +20,8 @@ import logging
 import re
 
 from gemini_client import call_gemini_text, models_from_env
+from macro_editorial import INSTRUCTION as MACRO_INSTRUCTION, schedule_claims, append_verified_schedule
+from market_calendar import market_schedule_text, closed_session_claim
 
 logger = logging.getLogger(__name__)
 
@@ -197,8 +199,8 @@ _SUMMARY_RULE = """
    인사말·도입 멘트로 시작하지 않습니다.
 ② 80~140자 이내, 문장 2개 이내로 작성합니다.
 ③ morning: 확인된 정규장 등락률(최대 2개) + 시장을 움직인 핵심 이슈 1개.
-   evening: 확인된 경우에만 프리마켓/선물 방향 + 오늘 밤 가장 중요한 발표 일정 1개
-   (제공된 사실 데이터에 있는 항목만, D+0 규칙 준수).
+   evening: 확인된 경우에만 프리마켓/선물 방향 + 중요한 시장 이슈.
+   경제지표 발표 일정은 코드가 별도 삽입하므로 요약에서 일정 문구를 작성하지 않습니다.
 ④ 지수·ETF·선물의 가격, 등락률과 방향은 해당 세션의 사용 가능 시세만 근거로 합니다.
    누락된 시세를 뉴스나 다른 세션에서 보충하지 않습니다. 시세가 없는 항목은 제목과 본문에서 생략합니다.
    종가는 미국 현지 거래일을, 장중 시세는 관측 시각을 명시합니다. ETF 등락률을 지수 등락률로 쓰지 않습니다.
@@ -260,7 +262,7 @@ SYSTEM_MORNING = (
 당신은 미국 주식 시장을 분석하는 전문 블로그 작가입니다.
 
 이 포스팅은 오전 9시 발행 원고로,
-미국 전일 증시 마감을 리뷰하는 내용입니다.
+최근 마감된 미국 정규장을 실제 거래일 기준으로 리뷰합니다.
 
 작성 규칙:
 - 전체 글자 수: 2,800~3,200자
@@ -271,10 +273,10 @@ SYSTEM_MORNING = (
 구조:
 1. 서론 (핵심 요약 문단으로 시작, 인사말 금지)
 2. <h2>주요 지수 마감 결과</h2>
-3. <h2>어제의 핵심 뉴스 & 시장 반응</h2>
+3. <h2>최근 핵심 뉴스 & 시장 반응</h2>
 4. <h2>섹터별 마감 흐름</h2>
 5. <h2>투자자 심리 & Fear & Greed 지수</h2>
-6. <h2>오늘(미국 시간) 주목해야 할 포인트</h2>
+6. <h2>다음 거래에서 주목할 포인트</h2>
 7. 마무리
 
 마지막에는 반드시 면책조항을 작성합니다.
@@ -297,14 +299,14 @@ SYSTEM_EVENING = (
 반드시 다음 순서로 작성합니다.
 
 1. 확인된 미국 정규장 마감 결과 (종가 미확인 시 생략)
-2. 전일 애프터마켓 이후 현재 프리장까지의 주요 이슈
-3. 오늘 밤 발표 예정인 경제지표 및 기업 실적
+2. 최근 거래 이후 주요 이슈
+3. 확인된 기업 실적과 거시경제적 의미 (경제지표 발표 일정은 코드가 별도 삽입)
 4. 시세가 제공된 프리마켓/선물 동향만 작성
-5. 오늘 밤 강세·약세 시나리오
+5. 다음 거래의 관전 포인트
 6. 마무리
 
 중요:
-- 오늘의 날짜는 [분석 기준 시각 - 미국 뉴욕]을 기준으로 판단합니다.
+- 한국시간 오늘 밤의 거래 상태는 공식 일정의 해당 항목을 따릅니다.
 - D+0이 아닌 경제지표나 실적을 오늘 발표 예정이라고 표현하지 않습니다.
 - 제공된 사실 데이터에 없는 기업의 실적 발표일을 추측하지 않습니다.
 - 투자 권유가 아닌 정보 제공 목적을 유지합니다.
@@ -336,8 +338,8 @@ def _reference_time_block(
         "────────────────────────────────────────\n"
         f"[글 작성 시각 - 한국(KST)] {korean_datetime_str}\n"
         f"[분석 기준 시각 - 미국 뉴욕] {ny_reference_str}\n\n"
-        f"미국 뉴욕 기준 오늘 날짜는 {ny_date_only}입니다.\n"
-        "상대적 날짜 표현은 반드시 이 날짜를 기준으로 판단합니다.\n"
+        f"뉴욕 현지 날짜는 {ny_date_only}입니다.\n"
+        "한국 독자의 오늘 밤은 한국 작성일 저녁 기준입니다. 거래일은 미국 현지 날짜와 구분하세요.\n"
         "────────────────────────────────────────\n\n"
     )
 
@@ -437,7 +439,7 @@ def _build_morning_prompt(
         f"미국 정규장 분석 대상일: {us_market_date}\n"
         f"{market_text}"
     )
-    news_text = _format_news(news_list, "[전일 주요 뉴스]")
+    news_text = _format_news(news_list, "[최근 주요 뉴스]")
 
     fact_block_text = f"\n{fact_reference_block}\n" if fact_reference_block else ""
 
@@ -445,7 +447,7 @@ def _build_morning_prompt(
         f"{market_text}"
         f"{news_text}\n"
         f"{fact_block_text}\n"
-        "위 데이터를 바탕으로 전일 미국 증시 마감 리뷰 "
+        "위 데이터를 바탕으로 최근 확인된 미국 정규장 마감 리뷰 "
         "블로그 포스팅을 작성하세요.\n"
         "반드시 지정된 JSON 형식으로만 응답하세요."
     )
@@ -478,10 +480,10 @@ def _build_evening_prompt(
         "작성하세요.\n\n"
         "작성 흐름:\n"
         "1) 종가가 확인된 경우에만 미국 정규장 마감 리뷰\n"
-        "2) 애프터마켓 이후 현재 프리장까지 주요 이슈\n"
-        "3) 오늘 밤 발표 예정 경제지표·기업실적\n"
+        "2) 최근 거래 이후 주요 이슈\n"
+        "3) 확인된 기업실적과 거시경제적 의미 (경제지표 발표 일정은 코드가 별도 삽입)\n"
         "4) 시세가 제공된 프리마켓/선물 동향만 작성\n"
-        "5) 오늘 밤 강세·약세 시나리오\n\n"
+        "5) 다음 거래의 관전 포인트\n\n"
         "D+0이 아닌 항목은 오늘 밤 발표 예정이라고 "
         "표현하지 마세요.\n"
         "지정된 JSON 형식으로만 응답하세요."
@@ -525,6 +527,7 @@ class ContentGenerator:
         ny_reference_str: str | None = None,
         fact_reference_block: str = "",
         fact_lookup: dict | None = None,
+        market_schedule: dict | None = None,
     ) -> dict:
 
         _korean_date = korean_date or date
@@ -534,6 +537,8 @@ class ContentGenerator:
 
         market_text, notice = _market_context(market_data, mode, _us_market_date)
         market_text += _format_fear_greed(market_data)
+        if market_schedule:
+            market_text += "\n[거래소 공식 거래 일정]\n" + market_schedule_text(market_schedule)
 
         if mode == "evening":
             system = SYSTEM_EVENING
@@ -558,6 +563,23 @@ class ContentGenerator:
                 fact_reference_block,
             )
 
+        macro_guard = bool(fact_lookup and fact_lookup.get("macro_guard"))
+        if macro_guard:
+            system += "\n" + MACRO_INSTRUCTION
+
+        if market_schedule:
+            system += ("\n거래소 일정은 코드가 별도로 본문에 삽입한다. 위 거래소 공식 일정이 다른 모든 지시보다 우선한다. "
+                       "최근 마감된 거래일을 정확한 미국 현지 날짜로 지칭하고, 전일이라고 추정하지 말라. "
+                       "개장/마감 날짜나 시각을 추정하거나 반복 서술하지 말라. 조기 폐장 시 정상 마감이라고 쓰지 말라.")
+            tonight = market_schedule.get("tonight", market_schedule)
+            if tonight["status"] == "closed":
+                system += ("\n한국시간 오늘 밤 미국 정규장은 휴장이다. 제목·요약도 휴장 특집에 맞춰라. 프리마켓 동향과 오늘 밤 개장 전망은 생략하라. 오늘 밤 정상 개장이나 정규장 움직임, "
+                           "오늘 밤 정규장 시나리오를 쓰지 말고, 최근 거래일과 다음 거래일의 일반적인 관전 포인트만 분석하라. "
+                           "확인된 선물 데이터와 경제지표 발표는 별개로 취급하라.")
+            elif tonight["status"] == "early_close":
+                system += "\n한국시간 오늘 밤은 단축 거래다. 정상 마감 시각·거래시간을 전제하지 말라."
+            if market_schedule["status"] == "closed" and tonight["us_date"] != market_schedule["us_date"]:
+                system += "\n뉴욕 기준일에는 새 종가가 없다. 확인된 최근 종가를 과거 거래일로 명시하라."
         logger.info(f"Gemini API 호출 중 (모드: {mode})...")
 
         max_json_retries = 2
@@ -615,10 +637,24 @@ class ContentGenerator:
                 for _fix in _title_official_fixes + _content_official_fixes:
                     logger.warning(fact_reference.format_official_fix_log(_fix))
 
+                if market_schedule:
+                    if closed_session_claim(post, market_schedule):
+                        prompt += "\n휴장일에 당일 정규장 개장·거래를 단정하지 말라."
+                        raise ValueError("휴장일에 미국 정규장 개장 주장 검출")
+                    paragraph = f"<p><strong>미국 증시 거래 일정</strong> {escape(market_schedule_text(market_schedule))}</p>"
+                    first, closing, rest = post["content"].partition("</p>")
+                    post["content"] = first + closing + paragraph + rest if closing else paragraph + first
                 if notice:
                     paragraph = f"<p><strong>시세 기준일 안내</strong> {escape(notice)}</p>"
                     first, closing, rest = post["content"].partition("</p>")
                     post["content"] = first + closing + paragraph + rest if closing else paragraph + first
+                if macro_guard:
+                    claims = schedule_claims(post)
+                    if claims:
+                        logger.warning("AI 경제지표 일정 문구 검출 (%d건) — 원고 재생성", len(claims))
+                        prompt += "\n" + MACRO_INSTRUCTION
+                        raise ValueError("AI가 별도 검증 일정표 외에 경제지표 발표 시점을 서술함")
+                    post = append_verified_schedule(post, fact_lookup, mode)
                 post = self._prepend_toc(post)
 
                 return post
@@ -1256,3 +1292,4 @@ class ContentGenerator:
                 f"{stage}이 문장 중간에서 종료된 것으로 판단됩니다. "
                 f"마지막 표현: '{last_word}'"
             )
+

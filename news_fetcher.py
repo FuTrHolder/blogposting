@@ -33,6 +33,8 @@ from zoneinfo import ZoneInfo
 import feedparser
 import requests
 
+from market_calendar import load_market_calendar, MarketCalendarUnavailable
+
 logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
@@ -72,12 +74,6 @@ YAHOO_FUTURES_SYMBOLS = {
 # 프리마켓/선물 마지막 봉이 이보다 오래되면 '낡은 데이터'로 보고 버립니다(분).
 INTRADAY_MAX_AGE_MIN = {"pre": 180, "futures": 90}
 
-# main.py의 US_MARKET_HOLIDAYS_2026과 동일 (연말에 다음 해 값으로 갱신 필요)
-_US_MARKET_HOLIDAYS = {
-    (1, 1), (1, 19), (2, 16), (4, 3), (5, 25),
-    (6, 19), (7, 3), (9, 7), (11, 26), (12, 25),
-}
-
 # Fear & Greed 엔드포인트 (순서대로 시도)
 _FEAR_GREED_URLS = [
     "https://production.dataviz.cnn.io/index/fearandgreed/graphdata",
@@ -98,17 +94,21 @@ def _resolve_mode(mode: str | None) -> str:
     return "morning" if datetime.now(KST).hour < 15 else "evening"
 
 
-def _session_of(ts_utc: datetime) -> str:
-    """UTC 시각이 미국 주식 시장의 어느 세션인지 반환 (pre/regular/post/closed)."""
+def _session_of(ts_utc: datetime, calendar) -> str:
+    """Equity session classification uses the confirmed close of that date."""
     et = ts_utc.astimezone(NY_TZ)
-    if et.weekday() >= 5:
+    try:
+        session = calendar.session(et.date())
+    except MarketCalendarUnavailable:
+        return "unknown"
+    if session.close is None:
         return "closed"
     t = et.hour * 60 + et.minute
     if 4 * 60 <= t < 9 * 60 + 30:
         return "pre"
-    if 9 * 60 + 30 <= t < 16 * 60:
+    if 9 * 60 + 30 <= t < session.close_minutes:
         return "regular"
-    if 16 * 60 <= t < 20 * 60:
+    if session.close_minutes <= t < 20 * 60:
         return "post"
     return "closed"
 
@@ -122,20 +122,9 @@ def _fmt_et(dt: datetime) -> str:
     return et.strftime("%m-%d %H:%M ") + (et.tzname() or "ET")
 
 
-def _is_non_trading_day(d: date) -> bool:
-    return d.weekday() >= 5 or (d.month, d.day) in _US_MARKET_HOLIDAYS
-
-
 def _expected_last_session_date(now_utc: datetime) -> date:
-    """지금 시점에서 '가장 최근에 마감된 정규장' 날짜."""
-    et = now_utc.astimezone(NY_TZ)
-    after_close = (et.hour * 60 + et.minute) >= 16 * 60
-    cand = et.date() if after_close else et.date() - timedelta(days=1)
-    for _ in range(10):
-        if not _is_non_trading_day(cand):
-            return cand
-        cand -= timedelta(days=1)
-    return cand
+    """Compatibility for standalone callers; main supplies the shared snapshot."""
+    return load_market_calendar(now_utc).last_completed(now_utc).day
 
 
 def _entry(
@@ -160,39 +149,36 @@ def _entry(
     }
 
 
-def _prev_regular_close(meta: dict, bars: list, day: date, session: str) -> float | None:
-    """
-    프리마켓/장중 등락률의 기준가(직전 정규장 종가)를 구합니다.
-    1순위: meta.regularMarketPrice (단, 그 시각이 day 이전 거래일일 때만 — 프리마켓
-           시간대에는 직전 정규장 종가를 가리킴)
-    2순위: 5분봉 중 정규장 구간(09:30~16:00 ET)의 마지막 봉 종가
-    """
+def _prev_regular_close(meta: dict, bars: list, day: date, session: str, calendar) -> float | None:
+    """Require the actual preceding equity session, not any stale older close."""
+    try:
+        prior = calendar.last_completed(datetime(day.year, day.month, day.day, 9, 30, tzinfo=NY_TZ))
+    except MarketCalendarUnavailable:
+        return None
     if session == "pre":
         rt, rp = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
         if rt and rp:
             try:
                 rdt = datetime.fromtimestamp(int(rt), tz=timezone.utc)
-                if rdt.astimezone(NY_TZ).date() < day:
+                if rdt.astimezone(NY_TZ).date() == prior.day:
                     return float(rp)
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 pass
-
-    cands = [
-        c for ts, c in bars
-        if _session_of(ts) == "regular" and ts.astimezone(NY_TZ).date() < day
-    ]
+    cands = [c for ts, c in bars if
+             prior.close - timedelta(minutes=10) <= ts < prior.close and
+             ts.astimezone(NY_TZ).date() == prior.day]
     return cands[-1] if cands else None
 
 
-def _futures_reference(bars: list, last_ts: datetime) -> float | None:
-    """선물 등락 기준가: 직전 정규장 마감 시각(16:00 ET) 직전 봉(15:50~16:00 ET)의 종가."""
+def _futures_reference(bars: list, last_ts: datetime, calendar) -> tuple[float, str] | None:
+    """Benchmark futures against the verified prior equity close, including early closes."""
+    try:
+        prior = calendar.last_completed(last_ts)
+    except MarketCalendarUnavailable:
+        return None
     for ts, close in reversed(bars):
-        if ts >= last_ts:
-            continue
-        et = ts.astimezone(NY_TZ)
-        t = et.hour * 60 + et.minute
-        if et.weekday() < 5 and 15 * 60 + 50 <= t < 16 * 60:
-            return close
+        if ts < last_ts and prior.close - timedelta(minutes=10) <= ts < prior.close:
+            return close, prior.close.strftime("%Y-%m-%d %H:%M ET")
     return None
 
 
@@ -208,7 +194,8 @@ def _pub_info(published_utc: datetime | None, now_utc: datetime) -> dict:
 
 
 class NewsFetcher:
-    def __init__(self, alpha_vantage_key: str):
+    def __init__(self, alpha_vantage_key: str, market_calendar=None):
+        self.market_calendar = market_calendar
         self.av_key = alpha_vantage_key
         self._av_exhausted = False  # 일일 한도 초과 시 이후 AV 호출 생략
 
@@ -315,15 +302,18 @@ class NewsFetcher:
             return []
 
     # ── 시장 데이터 수집 ────────────────────────────────────────────────────
-    def get_market_summary(self, mode: str | None = None) -> dict:
+    def get_market_summary(self, mode: str | None = None, reference_time: datetime | None = None) -> dict:
         """
         주요 지수 시세를 가져옵니다.
           - 공통: 정규장 종가 (Alpha Vantage ETF → Yahoo 지수 순), kind="regular"
           - evening: 프리마켓(ETF, kind="premarket") + 선물(kind="futures") 추가
         """
         mode = _resolve_mode(mode)
-        now_utc = datetime.now(timezone.utc)
-        expected = _expected_last_session_date(now_utc)
+        now_utc = (reference_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if self.market_calendar is None and mode == "evening":
+            self.market_calendar = load_market_calendar(now_utc)
+        expected = (self.market_calendar.last_completed(now_utc).day
+                    if self.market_calendar else _expected_last_session_date(now_utc))
         summary: dict = {}
 
         for index_name, etf in AV_INDEX_ETFS.items():
@@ -348,7 +338,10 @@ class NewsFetcher:
 
         if mode == "evening":
             pre_cnt = fut_cnt = 0
-            for index_name, etf in AV_INDEX_ETFS.items():
+            equity_open = self.market_calendar.session(now_utc.astimezone(NY_TZ).date()).close is not None
+            if not equity_open:
+                logger.info("공식 미국 주식시장 휴장일 — ETF 프리마켓/정규장 시세 수집 생략")
+            for index_name, etf in (AV_INDEX_ETFS.items() if equity_open else []):
                 data = self._fetch_premarket_quote(etf)
                 if data:
                     summary[f"{index_name} ({etf} ETF 프리마켓)"] = data
@@ -495,7 +488,7 @@ class NewsFetcher:
 
         last_ts, last_px = bars[-1]
         age_min = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60
-        session = _session_of(last_ts)
+        session = _session_of(last_ts, self.market_calendar)
 
         if not 0 <= age_min <= INTRADAY_MAX_AGE_MIN["pre"]:
             logger.warning(
@@ -510,7 +503,7 @@ class NewsFetcher:
             return None
 
         day = last_ts.astimezone(NY_TZ).date()
-        ref = _prev_regular_close(meta, bars, day, session)
+        ref = _prev_regular_close(meta, bars, day, session, self.market_calendar)
         if not ref:
             logger.warning(f"프리마켓 기준가(직전 정규장 종가)를 구하지 못함 ({symbol}) → 사용 안 함")
             return None
@@ -549,21 +542,22 @@ class NewsFetcher:
             )
             return None
 
-        ref = _futures_reference(bars, last_ts)
-        if not ref:
-            logger.warning(f"선물 기준가(16:00 ET 직전 봉)를 구하지 못함 ({symbol}) → 사용 안 함")
+        benchmark = _futures_reference(bars, last_ts, self.market_calendar)
+        if not benchmark:
+            logger.warning(f"선물 기준가(공식 직전 정규장 마감 직전 봉)를 구하지 못함 ({symbol}) → 사용 안 함")
             return None
 
+        ref, benchmark_label = benchmark
         change = last_px - ref
         pct = change / ref * 100
         logger.info(
-            f"[선물 검증] {symbol}: 현재 {last_px:.2f} / 기준(16:00 ET 직전 봉) {ref:.2f} "
+            f"[선물 검증] {symbol}: 현재 {last_px:.2f} / 기준({benchmark_label} 직전 봉) {ref:.2f} "
             f"→ {pct:+.2f}% | 마지막 봉 {_fmt_et(last_ts)} ({_fmt_kst(last_ts)})"
         )
         return _entry(
             last_px, change, pct,
             kind="futures", session="futures", source="Yahoo Finance",
-            basis="선물 (직전 정규장 마감 시각 선물가 대비)",
+            basis=f"선물 (미국 정규장 {benchmark_label} 마감 직전 선물가 대비)",
             as_of=_fmt_et(last_ts), as_of_kst=_fmt_kst(last_ts),
             note="선물 가격 수준은 ETF/지수와 다르므로 등락률 위주로만 서술",
         )
@@ -618,3 +612,4 @@ class NewsFetcher:
 
         logger.warning("Fear & Greed 지수 조회 최종 실패 → N/A 반환")
         return {"score": None, "rating": "N/A"}
+

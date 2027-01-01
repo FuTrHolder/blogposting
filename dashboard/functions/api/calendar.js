@@ -11,7 +11,7 @@ import { validDate, readBounded } from "../../lib/security.js";
 // 3. 미국 증시에 의미 있는 주요 경제지표만 필터링
 // 4. 동일 이벤트 중복 제거
 // 5. 실제 / 예상 / 이전 값 유지
-// 6. Investing.com → Forex Factory → fallback 순서 유지
+// 6. Investing.com → Forex Factory (추정 일정 생성 금지)
 // 7. 기존 API 응답 구조 최대한 유지
 
 const INVESTING =
@@ -249,11 +249,18 @@ export async function onRequestGet(context) {
   canonical.searchParams.set("to", to);
   const cacheKey = new Request(canonical.href, { method: "GET" });
   const hit = await cache.match(cacheKey);
-  if (hit) return withCors(hit);
+  if (hit) {
+    try {
+      const cached = await hit.clone().json();
+      if (["kr.investing.com", "forexfactory"].includes(cached.source)) return withCors(hit);
+    } catch {
+      // Invalid/legacy synthetic cache entries are never returned.
+    }
+  }
 
   let events = [];
 
-  let source = "fallback-schedule";
+  let source = "unavailable";
 
   /* =======================================================
    * 1. Investing.com
@@ -308,21 +315,15 @@ export async function onRequestGet(context) {
     }
   }
 
-  /* =======================================================
-   * 3. 자체 fallback
-   * ===================================================== */
-
+  // Never invent release dates when both live providers are unavailable.
   if (!events.length) {
-    events = fallbackUsWeek(
-      from,
-      to
-    );
+    return withCors(json({ error: "실시간 경제지표 일정 확인 불가", source: "unavailable", events: [] }, 503));
   }
 
   /* =======================================================
    * 최종 정제
    *
-   * Investing / FF / fallback 모두 동일한 기준 적용
+   * Investing / FF 모두 동일한 기준 적용
    * ===================================================== */
 
   events = normalizeAndFilterEvents(
@@ -634,6 +635,8 @@ function parseInvestingHtml(html) {
 
       event:
         translated,
+
+      original_event: rawName,
 
       actual,
 
@@ -1591,6 +1594,8 @@ function parseFfJson(
           title
         ),
 
+      original_event: title,
+
       actual:
         r.actual != null
           ? String(
@@ -1612,179 +1617,6 @@ function parseFfJson(
             )
           : null,
     });
-  }
-
-  return events;
-}
-
-/* =========================================================
- * 자체 fallback
- * ======================================================= */
-
-function fallbackUsWeek(
-  from,
-  to
-) {
-  const events = [];
-
-  let cursor =
-    from;
-
-  while (
-    cursor <= to
-  ) {
-    const wd =
-      new Date(
-        cursor +
-          "T12:00:00+09:00"
-      ).getDay();
-
-    const push =
-      (
-        hhmm,
-        importance,
-        event,
-        forecast,
-        previous
-      ) => {
-        const [
-          h,
-          mi,
-        ] =
-          hhmm.split(
-            ":"
-          );
-
-        events.push({
-          ...kstParts(
-            cursor +
-              " " +
-              h +
-              ":" +
-              mi +
-              ":00"
-          ),
-
-          currency:
-            "USD",
-
-          importance,
-
-          event,
-
-          actual:
-            null,
-
-          forecast:
-            forecast ||
-            null,
-
-          previous:
-            previous ||
-            null,
-        });
-      };
-
-    /*
-     * 화요일
-     */
-    if (
-      wd === 2
-    ) {
-      push(
-        "21:30",
-        2,
-        "건축허가"
-      );
-
-      push(
-        "21:30",
-        2,
-        "주택착공"
-      );
-    }
-
-    /*
-     * 수요일
-     */
-    if (
-      wd === 3
-    ) {
-      push(
-        "22:00",
-        2,
-        "기존주택판매"
-      );
-    }
-
-    /*
-     * 목요일
-     */
-    if (
-      wd === 4
-    ) {
-      push(
-        "21:30",
-        3,
-        "신규 실업수당 청구건수",
-        "230K",
-        "227K"
-      );
-
-      push(
-        "23:00",
-        2,
-        "경기선행지수"
-      );
-    }
-
-    /*
-     * 금요일
-     */
-    if (
-      wd === 5
-    ) {
-      const dayNum =
-        Number(
-          cursor.slice(
-            -2
-          )
-        );
-
-      if (
-        dayNum <= 7
-      ) {
-        push(
-          "21:30",
-          3,
-          "비농업 고용지수"
-        );
-
-        push(
-          "21:30",
-          3,
-          "실업률"
-        );
-      } else {
-        push(
-          "21:30",
-          3,
-          "개인소비지출(PCE)"
-        );
-
-        push(
-          "22:45",
-          2,
-          "시카고 PMI"
-        );
-      }
-    }
-
-    cursor =
-      addDaysYmd(
-        cursor,
-        1
-      );
   }
 
   return events;
